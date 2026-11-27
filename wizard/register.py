@@ -1,23 +1,19 @@
 """Turn a workflow config into a named automation whose checkpoints are proved.
 
-Phase 3 of the automation layer. The wizard authors a click/fill plan and proves
-the save; this module takes that plan and answers the one question the plan
-cannot answer by itself - *which screen does each step belong on?* - by running
-it once and watching.
+Phase 3 of the automation layer. The wizard authors an ordered click/fill plan;
+this module proves its steps and answers the one question the plan cannot answer
+by itself - *which screen does each step belong on?* - by running it once and
+watching.
 
 The rule that keeps this honest:
 
 * a checkpoint is **observed**, never guessed. The proof pass reads the screen
   immediately before each step and records what it saw, so the checkpoint is a
   fact about this application, not a guess by the model;
-* nothing is written unless every step ran and every screen in between was one
-  the state table already knows. A plan proved on a `POPUP` would carry a
-  checkpoint that can never be satisfied again.
-
-Registering proves the plan by running it as it will run: the steps once (and
-once per row, when the plan has rows), then Save clicked once at the end. The
-record that save creates is the evidence, and a save that cannot be confirmed
-means nothing is registered.
+* unknown FACT windows can be added to the table only after an explicit
+  registration-time confirmation; no dialog is dismissed automatically;
+* legacy workflows may use a runner-owned Save, while step-driven workflows
+  include Save and follow-up dialogs in their ordered plan and do no save check.
 """
 
 from __future__ import annotations
@@ -31,10 +27,24 @@ from core.automation.launcher import write_launcher
 from core.automation.model import Automation, AutomationError, AutomationStep
 from core.automation.registry import AutomationNameError, validate_name
 from core.automation.registry import save as save_automation
-from core.config import AgentConfig, ConfigError, load_config
+from core.config import AgentConfig, AppConfig, ConfigError, load_config
 from desktop.state.fact import FactError, attach as attach_fact
-from desktop.state.recognizer import StateMatch, detect
-from desktop.state.states import StateTable, StateTableError, load_state_table
+from desktop.state.recognizer import (
+    Observation,
+    StateMatch,
+    detect,
+    match as match_observation,
+    observe,
+)
+from desktop.state.states import (
+    ControlNeed,
+    MatchSpec,
+    StateSpec,
+    StateTable,
+    StateTableError,
+    load_state_table,
+    save_state_table,
+)
 from desktop.types import WindowInfo
 from desktop.uia.uia import UIAError, UIAInspection, inspect_window
 from desktop.windows.window import WindowError
@@ -104,6 +114,101 @@ class RegisterResult:
         return tuple(self.automation.state_ids()) if self.automation else ()
 
 
+def prompt_unknown_state(
+    current: StateMatch,
+    *,
+    table: StateTable,
+    output: Callable[[str], None] = print,
+) -> StateSpec | None:
+    """Ask, during registration only, whether an unknown FACT window is expected."""
+    window = current.window
+    if current.state_id != "POPUP" or window is None or not window.handle:
+        return None
+
+    if window.controls is None:
+        try:
+            observation = observe(
+                table.process, scan_handles=[int(window.handle)]
+            )
+            current = match_observation(observation, table)
+            window = current.window or window
+            if current.known:
+                output(
+                    f"  Re-read matched registered state {current.state_id!r}; "
+                    "this is not a new state."
+                )
+                return None
+        except (WindowError, UIAError, OSError) as exc:
+            output(f"  cannot inspect the new window: {exc}")
+
+    output(f"  New FACT window during registration: {window.title!r}")
+    output(f"  Window class: {window.class_name or '(unknown)'}")
+    output(f"  Window automation id: {window.auto_id or '(unavailable)'}")
+    controls = list(window.controls or ())
+    if controls:
+        output("  Controls: " + ", ".join(str(item) for item in controls[:12]))
+    else:
+        output("  Controls could not be read; no click will be attempted on it.")
+    try:
+        answer = input("  Is this an expected workflow state? [y/N]: ").strip().casefold()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if answer not in ("y", "yes"):
+        output("  Registration stopped at the unrecognized window; nothing was clicked.")
+        return None
+
+    while True:
+        try:
+            state_id = input("  State name (letters, digits, _ or -): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if (
+            state_id
+            and state_id[0].isalpha()
+            and all(char.isalnum() or char in "_-" for char in state_id)
+            and state_id not in table.ids()
+        ):
+            break
+        output("  Choose a unique state name using letters, digits, _ or -.")
+
+    stable_controls: list[ControlNeed] = []
+    seen: set[tuple[str, str]] = set()
+    for control in controls:
+        if control.type.casefold() not in {"button", "splitbutton"}:
+            continue
+        key = ("id", control.auto_id) if control.auto_id else ("name", control.name)
+        if not key[1] or key in seen:
+            continue
+        seen.add(key)
+        stable_controls.append(
+            ControlNeed(auto_id=control.auto_id)
+            if control.auto_id
+            else ControlNeed(name=control.name)
+        )
+        if len(stable_controls) == 2:
+            break
+
+    auto_id = window.auto_id.strip()
+    title = window.title.strip()
+    if not auto_id and not title:
+        output("  This window has no stable title or automation id; it cannot be named safely.")
+        return None
+    spec = StateSpec(
+        id=state_id,
+        label=state_id.replace("_", " ").replace("-", " ").title(),
+        match=MatchSpec(
+            auto_id=auto_id,
+            title_is=None if auto_id else title,
+            require=stable_controls,
+        ),
+        provisional=True,
+        samples=1,
+        control_count=len(controls),
+    )
+    output(f"  State {state_id!r} accepted for this registration.")
+    return spec
+
+
 def _slug(text: str, fallback: str) -> str:
     """A step id fragment: letters, digits and dashes only."""
     cleaned = "".join(
@@ -163,9 +268,9 @@ def _planned_steps(config: AgentConfig) -> list[tuple[int, FormStep]]:
     save_button = config.actions.save_button.strip().casefold()
     planned: list[tuple[int, FormStep]] = []
     for position, item in enumerate(config.workflow.steps):
-        if isinstance(item, (ClickStep, DoubleClickStep)) and (
-            item.button.strip().casefold() == save_button
-        ):
+        if config.actions.save_after_steps and isinstance(
+            item, (ClickStep, DoubleClickStep)
+        ) and item.button.strip().casefold() == save_button:
             continue
         planned.append((position, item))
     return planned
@@ -201,7 +306,7 @@ def draft_automation(
             state = str(states[position])
         steps.append(_step_payload(item, len(steps) + 1, state))
 
-    if not steps:
+    if not steps and config.actions.save_after_steps:
         raise RegisterError(
             f"the workflow's only step clicks "
             f"{config.actions.save_button!r}, which is the save itself; add at "
@@ -212,9 +317,18 @@ def draft_automation(
     # config carries no footprint the typed values are the candidates: if none
     # of them shows up after Save, the record did not land and registration
     # fails instead of blessing a plan whose save was rejected.
-    verifier = "none" if config.confirmation.verifier == "none" else "row"
-    footprint = list(config.confirmation.footprint)
-    if verifier == "row" and not footprint:
+    verifier = (
+        "none"
+        if not config.actions.save_after_steps
+        or config.confirmation.verifier == "none"
+        else "row"
+    )
+    footprint = (
+        list(config.confirmation.footprint)
+        if config.actions.save_after_steps
+        else []
+    )
+    if config.actions.save_after_steps and verifier == "row" and not footprint:
         footprint = list(
             dict.fromkeys(
                 item.key
@@ -230,7 +344,13 @@ def draft_automation(
             "fields": [item.model_dump() for item in config.fields],
             "steps": steps,
             "save": {
+                "mode": (
+                    "after_steps"
+                    if config.actions.save_after_steps
+                    else "steps"
+                ),
                 "button": save_button,
+                "check": config.actions.save_after_steps,
                 # Proven locally during registration and refined from it: a
                 # model call at run time is not part of this design.
                 "verifier": verifier,
@@ -305,11 +425,13 @@ def register_automation(
     automations_root: str | Path | None = None,
     table: StateTable | None = None,
     detector: Callable[[], StateMatch] | None = None,
-    attach: Callable[[AgentConfig], WindowInfo] = attach_fact,
+    attach: Callable[[AppConfig], WindowInfo] = attach_fact,
     inspect: Callable[[WindowInfo], UIAInspection] = inspect_window,
     execute: Callable[..., PlanResult] = execute_form_steps,
     close_form: Callable[..., bool] = clear_open_form,
     authored_states: Sequence[str | None] | None = None,
+    authored_matches: Sequence[StateMatch | None] | None = None,
+    accept_unknown_state: Callable[..., StateSpec | None] | None = None,
     save_call: Callable[..., SaveResult] | None = None,
     check_save: bool = True,
     footprint_for: Callable[..., list[str]] = decide_footprint,
@@ -319,14 +441,13 @@ def register_automation(
 ) -> RegisterResult:
     """Prove the workflow on the live screen and register it as an automation.
 
-    The proof is the real thing: the plan is executed once and Save is clicked
-    once at the end, because that is exactly what a run does. A registration
-    that cannot save is not a proven plan, so nothing is written in that case.
+    Legacy workflows click and verify their runner-owned Save. Step-driven
+    workflows prove the complete ordered click sequence, including Save and any
+    follow-up dialogs, and deliberately do not issue or verify another Save.
 
-    ``check_save=False`` is for an app whose save cannot be proved at all (a
-    trial build that refuses to write the database). The steps are still proved
-    - each one is run once and learns its screen - but Save is not clicked here
-    and later runs click it without looking for the record afterwards.
+    ``accept_unknown_state`` is called only during registration. It may return a
+    state after the user confirms and names a FACT-owned window; runtime never
+    prompts to learn states or dismisses unknown windows.
 
     ``authored_states`` is optional and only the wizard passes it: the screen
     each step ran on while the plan was being written. With it the proof starts
@@ -353,7 +474,57 @@ def register_automation(
         )
 
     detect_now = detector or (lambda: detect(table))
-    screen = detect_now()
+
+    def register_state(match: StateMatch) -> str | None:
+        if match.known:
+            return match.state_id
+        if match.window is not None:
+            observed = match_observation(
+                Observation(process=table.process, windows=(match.window,)), table
+            )
+            if observed.known:
+                return observed.state_id
+        if accept_unknown_state is None:
+            return None
+        state = accept_unknown_state(match, table=table, output=output)
+        if state is None:
+            # The registration prompt may have re-read a transient window and
+            # found that it was already registered. Re-detect so that result is
+            # used instead of treating that state as an unresolved popup.
+            refreshed = detect_now()
+            return refreshed.state_id if refreshed.known else None
+        if state.id in table.ids():
+            output(f"  state {state.id!r} already exists; refusing to overwrite it")
+            return None
+        table.states.append(state)
+        try:
+            save_state_table(table)
+        except (OSError, ValueError) as exc:
+            table.states.pop()
+            output(f"  the new state could not be saved: {exc}")
+            return None
+        output(f"  state table updated with {state.id!r}")
+        return state.id
+
+    def accept_state(match: StateMatch) -> StateMatch:
+        if match.known:
+            return match
+        if register_state(match) is None:
+            return match
+        return detect_now()
+
+    proof_authored_states = list(authored_states or ())
+    if authored_matches is not None:
+        if len(proof_authored_states) < len(authored_matches):
+            proof_authored_states.extend(
+                [None] * (len(authored_matches) - len(proof_authored_states))
+            )
+        for position, authored_match in enumerate(authored_matches):
+            if authored_match is None or proof_authored_states[position]:
+                continue
+            proof_authored_states[position] = register_state(authored_match)
+
+    screen = accept_state(detect_now())
     if not screen.known:
         return RegisterResult(
             REFUSED,
@@ -389,6 +560,9 @@ def register_automation(
         )
 
     proof_config = draft.to_config()
+    if proof_config.workflow is None:
+        return RegisterResult(REFUSED, name, "the proof config has no workflow")
+    proof_workflow = proof_config.workflow
     try:
         window = attach(proof_config.app)
         inspection = inspect(window)
@@ -396,8 +570,11 @@ def register_automation(
         return RegisterResult(FAILED, name, f"cannot read the target window: {exc}")
 
     def refresh() -> tuple[WindowInfo, UIAInspection]:
-        """Re-attach after a click, because FACT may have changed windows."""
+        """Re-attach after a click, prompting before accepting a new FACT state."""
         try:
+            current = accept_state(detect_now())
+            if not current.known:
+                raise FactError(current.message())
             fresh_window = attach(proof_config.app)
             return fresh_window, inspect(fresh_window)
         except (FactError, WindowError, UIAError) as exc:
@@ -406,7 +583,7 @@ def register_automation(
     # A script types the header and the rows into the form it finds. Proving it
     # on top of a form the wizard already filled would enter the document a
     # second time - and then Save both copies - so the proof starts clean.
-    if any(isinstance(item, ScriptStep) for item in proof_config.workflow.steps):
+    if any(isinstance(item, ScriptStep) for item in proof_workflow.steps):
         output("  before proving: closing any form left open by the wizard")
         try:
             closed = close_form(
@@ -464,13 +641,13 @@ def register_automation(
     planned = _planned_steps(proof_config)
     start = 0
     here = detect_now()
-    if authored_states and here.known:
+    if proof_authored_states and here.known:
         start = proof_start(draft.steps, here.state_id)
         # Only a step whose screen is known may be skipped. A script or a
         # designed segment carries no recorded screen, so the proof still has
         # to see it - and the steps after it - itself.
         if start and not all(
-            authored_states[position] for position, _ in planned[:start]
+            proof_authored_states[position] for position, _ in planned[:start]
         ):
             start = 0
     proving = [item for _, item in planned[start:]]
@@ -482,7 +659,12 @@ def register_automation(
         )
     else:
         output(
-            f"  proving {len(draft.steps)} step(s); Save is clicked once at the end"
+            f"  proving {len(draft.steps)} step(s)"
+            + (
+                "; Save/dialog actions are included in the steps"
+                if draft.save.mode == "steps"
+                else "; Save is clicked once at the end"
+            )
         )
     try:
         result = execute(
@@ -493,7 +675,7 @@ def register_automation(
             labels={item.name: item.field for item in proof_config.fields},
             types={item.name: item.type for item in proof_config.fields},
             delay=proof_config.safety.action_delay_seconds,
-            pause_after_click=proof_config.workflow.pause_after_click_seconds,
+            pause_after_click=proof_workflow.pause_after_click_seconds,
             require_foreground=proof_config.app.require_foreground,
             settle_seconds=SETTLE_SECONDS,
             # The proof runs a ``run`` step for real, against the same values
@@ -546,7 +728,17 @@ def register_automation(
     except (RegisterError, AutomationError) as exc:
         return RegisterResult(FAILED, name, str(exc), steps_run=result.steps_run)
 
-    if not check_save:
+    if draft.save.mode == "steps":
+        # Save and any follow-up dialogs were proved as ordinary steps. The
+        # application offers no reliable post-save evidence, so do not make
+        # a second Save click or attempt a screen-based confirmation.
+        draft.save.check = False
+        draft.save.verifier = "none"
+        draft.save.footprint = []
+        draft.verified = True
+        draft.touch()
+        output("  save: handled by workflow steps; no post-save check")
+    elif not check_save:
         # No proof save is attempted: an app that refuses to write would only
         # produce a dialog to clear up, and there would be nothing to look for
         # anyway. What was proved is the steps, and that is what a run repeats.
@@ -686,6 +878,7 @@ __all__ = [
     "assign_checkpoints",
     "describe_checkpoints",
     "proof_start",
+    "prompt_unknown_state",
     "draft_automation",
     "register_automation",
 ]

@@ -223,6 +223,8 @@ def test_config_data_has_no_business_values() -> None:
     assert data["fields"] == [
         {"name": "Amount", "field": "Total", "type": "number"}
     ]
+    assert data["actions"]["save_after_steps"] is False
+    assert data["confirmation"]["verifier"] == "none"
     assert "values" not in data
     assert "excel" not in data
 
@@ -296,27 +298,27 @@ def test_generate_config_writes_a_loadable_workflow(tmp_path: Path) -> None:
     config = load_config(path)
     assert config.app.title_contains == "Clients"
     assert config.actions.save_button == "Save client"
+    assert config.actions.save_after_steps is False
     assert config.workflow is not None
     assert len(config.workflow.steps) == 2
     assert config.fields[0].name == "Amount"
 
 
 # ------------------------------------------------------------- the save step --
-def test_the_plans_save_click_becomes_the_save_action() -> None:
-    button, steps, dropped = _take_save_step(
-        [
-            {"action": "click", "button": "&Add"},
-            {"action": "fill", "key": "customer"},
-            {"action": "click", "button": "Save & Close"},
-        ]
-    )
-
-    assert dropped is True
-    assert button == "Save & Close"
-    assert steps == [
+def test_save_and_close_stays_as_an_ordinary_workflow_step() -> None:
+    plan = [
         {"action": "click", "button": "&Add"},
         {"action": "fill", "key": "customer"},
+        {"action": "click", "button": "Save & Close"},
+        {"action": "click", "button": "OK"},
+        {"action": "click", "button": "Cancel"},
     ]
+
+    button, steps, dropped = _take_save_step(plan)
+
+    assert dropped is False
+    assert button == "Save"
+    assert steps == plan
 
 
 def test_a_plan_without_a_save_click_keeps_its_steps() -> None:

@@ -31,15 +31,19 @@ from core.config import (
     load_env,
     project_root,
 )
+from desktop.screenshots.capture import CaptureError, capture_window
+from desktop.state.recognizer import ControlView, StateMatch, WindowView
 from desktop.state.fact import (
     FACT_PROCESS,
     FactError,
     FactScreen,
+    detect_state,
     read_current,
     read_screen,
     wait_for_screen,
+    window_for,
 )
-from desktop.uia.uia import UIAError
+from desktop.uia.uia import UIAError, inspect_window
 from execution.actions.engine import SETTLE_SECONDS, execute_form_steps
 from execution.workflows.runner import load_values
 
@@ -118,23 +122,62 @@ def _attach_fact() -> tuple[str, str] | None:
 
 
 def _read_fact_screen(seconds: float = 10.0) -> FactScreen | None:
-    """Capture and inspect the FACT screen that is on top right now."""
+    """Read the top FACT window, even before registration names its state."""
     try:
-        return read_screen(seconds=seconds)
-    except FactError as exc:
+        match = detect_state(seconds=seconds)
+        if match.known:
+            return read_screen(seconds=seconds)
+        if match.window is None or not match.window.handle:
+            return read_screen(seconds=seconds)
+        window = window_for(match)
+        capture = capture_window(window)
+        inspection = inspect_window(window)
+        observed_window = match.window
+        if observed_window is not None:
+            observed_window = WindowView(
+                title=window.title,
+                class_name=window.class_name,
+                auto_id=observed_window.auto_id,
+                z_order=observed_window.z_order,
+                is_foreground=observed_window.is_foreground,
+                handle=window.handle,
+                controls=tuple(
+                    ControlView(
+                        type=item.control_type,
+                        name=item.name,
+                        auto_id=item.automation_id,
+                        enabled=item.enabled,
+                    )
+                    for item in inspection.candidates
+                ),
+            )
+            match = StateMatch(
+                state_id=match.state_id,
+                window=observed_window,
+                evidence=match.evidence,
+                stack=match.stack,
+                pending=match.pending,
+                detail=match.detail,
+            )
+        return FactScreen(window, capture, inspection, match)
+    except (FactError, CaptureError, UIAError) as exc:
         print(f"[WARN] {exc}")
         return None
 
 
 def _reacquire_fact() -> tuple[Any, Any]:
-    """Re-resolve the FACT window after a click (the executor's refresh hook)."""
+    """Re-resolve the current FACT window, including an unnamed modal dialog."""
     try:
-        window, inspection, _match = read_current(seconds=5.0)
-    except FactError as exc:
+        match = detect_state(seconds=5.0)
+        if match.window is None or not match.window.handle:
+            window, inspection, _match = read_current(seconds=5.0)
+            return window, inspection
+        window = window_for(match)
+        return window, inspect_window(window)
+    except (FactError, CaptureError, UIAError) as exc:
         # The executor knows how to report a UIA failure; a FactError escaping
         # to the chat window would only produce a traceback.
         raise UIAError(str(exc)) from exc
-    return window, inspection
 
 
 def _step_session_dir() -> Path:
@@ -154,22 +197,8 @@ def _save_shot(capture: Any, directory: Path, name: str) -> Path:
 def _take_save_step(
     steps: list[dict[str, Any]],
 ) -> tuple[str, list[dict[str, Any]], bool]:
-    """The save button the plan ends with, and the plan without that step.
-
-    The wizard no longer asks which button saves: the last click in the plan is
-    the one the AI found, and it becomes the save action that the runner clicks
-    once, after the last row. A plan whose last click is not a save keeps its
-    steps and saves on the default button.
-    """
-    if not steps:
-        return "Save", steps, False
-    last = steps[-1]
-    if last.get("action") != "click":
-        return "Save", steps, False
-    button = str(last.get("button") or "").strip()
-    if "save" not in button.casefold():
-        return "Save", steps, False
-    return button, steps[:-1], True
+    """Keep every click in the workflow; saving is an authored step here."""
+    return "Save", steps, False
 
 
 def _describe_step(step: dict) -> str:
@@ -372,6 +401,7 @@ def _config_data(
         "fields": fields,
         "actions": {
             "save_button": save_button,
+            "save_after_steps": False,
             "new_record_button": None,
             "wait_after_save_seconds": 1.0,
         },
@@ -396,6 +426,8 @@ def _config_data(
             "error_region": None,
             "success_pattern": "",
             "error_patterns": [],
+            "verifier": "none",
+            "footprint": [],
         },
         "safety": {
             "stop_hotkey": "alt+t",
@@ -547,6 +579,7 @@ def run_wizard(
     #: Registration proves what is left of the plan from the screen FACT shows,
     #: so it has to know where the earlier steps belong.
     authored_states: list[str | None] = []
+    authored_matches: list[StateMatch | None] = []
     #: Only for refusing the same segment twice; the plan holds its steps.
     chosen_segments: list[str] = []
     labels: dict[str, str] = {}
@@ -652,6 +685,7 @@ def run_wizard(
                 )
                 steps.append(script_step(entry, args=raw.split()))
                 authored_states.append(None)
+                authored_matches.append(None)
                 print(
                     f"  {name!r} runs here, after the {len(steps) - 1} step(s) "
                     "above it. It types into the form itself and never clicks Save."
@@ -673,6 +707,7 @@ def run_wizard(
             added = _segment_steps(segment)
             steps.extend(added)
             authored_states.extend([None] * len(added))
+            authored_matches.extend([None] * len(added))
             for field in segment.fields:
                 labels.setdefault(field.name, field.field)
                 types.setdefault(field.name, field.type)
@@ -708,11 +743,12 @@ def run_wizard(
                 {
                     "action": "run",
                     "script": script,
-                    "args": raw_args.split(),
+                    "args": args,
                     "timeout_seconds": 900.0,
                 }
             )
             authored_states.append(None)
+            authored_matches.append(None)
             print(
                 f"  {script!r} will run here, after the {len(steps) - 1} step(s) "
                 "above it. It types into the form itself and never clicks Save."
@@ -829,29 +865,17 @@ def run_wizard(
             print(f"  note: {note}")
         if result.problems:
             print(f"  The screen did not take that: {'; '.join(result.problems)}")
-            if plan.kind in ("click", "double_click") and "save" in str(
-                plan.label
-            ).casefold():
-                # The click did happen; what followed was the app answering it.
-                # Saving is not a step to add - and a plan that carried it would
-                # save the record twice.
-                print(
-                    "  Save is not a step you add: it is clicked once, after "
-                    "your last step. Clear the box the app put up (if any) and "
-                    "carry on adding what comes before it."
-                )
-            else:
-                print(
-                    "  The form is left as it is; fix it by hand and add the "
-                    "step again."
-                )
+            print(
+                "  The form is left as it is; fix it by hand and add the "
+                "step again."
+            )
             continue
 
         live_values.update(step_values)
         # The screen this step ran on, kept for registration: it is what lets a
         # proof start where the app is instead of replaying the plan from its
         # first step, which the app has already left behind.
-        authored = live.match.state_id
+        authored = live.match.state_id if live.match.known else None
         if plan.kind in ("click", "double_click"):
             step_data: dict[str, Any] = {
                 "action": plan.kind,
@@ -863,9 +887,11 @@ def run_wizard(
                 )
             steps.append(step_data)
             authored_states.append(authored)
+            authored_matches.append(live.match)
         elif plan.kind == "key":
             steps.append({"action": "key", "keys": plan.keypress})
             authored_states.append(authored)
+            authored_matches.append(live.match)
         else:
             for fill in plan.fills:
                 labels.setdefault(fill.key, fill.label)
@@ -877,21 +903,13 @@ def run_wizard(
                     }
                 )
                 authored_states.append(authored)
+                authored_matches.append(live.match)
         print(f"[ OK ] Step {index} done on the live screen.")
 
     print()
-    # Save is not a question any more: the plan itself ends with the click that
-    # saves. The button the AI chose is taken out of the steps and becomes the
-    # save action, which the runner clicks exactly once, after the last step.
-    save_button, steps, dropped = _take_save_step(steps)
-    if dropped and len(authored_states) == len(steps) + 1:
-        # The save click left the plan, so its screen leaves with it.
-        authored_states.pop()
-    if dropped:
-        print(
-            f"  Save is the last step of the plan ({save_button!r}); it is clicked "
-            "once, after the last row."
-        )
+    # Save & Close and any follow-up dialogs remain ordinary ordered steps.
+    # The runner must not append its own Save action or verification afterward.
+    save_button, steps, _dropped = _take_save_step(steps)
     # Every key the plan actually types, in the order it met them - including
     # the ones a designed segment brought, which no AI step ever saw.
     field_configs = [
@@ -918,44 +936,37 @@ def run_wizard(
     print("=" * 72)
     for index, step in enumerate(steps, start=1):
         print(f"  {index}. {_describe_step(step)}")
-    print(f"  Save button : {save_button} (clicked once, at the end)")
+    print("  Save handling: explicit workflow steps; no extra save or post-save check")
     print(f"  Config      : {config_file}")
     print("  Safety      : Alt+T (Stop) | Alt+P (Pause) | Alt+R (Resume)")
     print("=" * 72)
-    print("  The workflow is written but not yet proved: proving it runs the whole")
-    print("  plan and saves one record. Registering below does that.")
+    print("  The workflow is written but not yet proved: registration runs the")
+    print("  ordered steps once and does not add a separate Save or save check.")
 
-    # Save it as a resumable automation too. The proof pass runs the steps once
-    # more without clicking Save, which is what teaches each step its screen.
+    # Save it as a resumable automation too. Registration proves the authored
+    # clicks and prompts before accepting any newly encountered FACT state.
     print()
     if _prompt_yes_no(
-        "Register this as a reusable automation now? (it runs the whole plan "
-        "and saves one record)",
+        "Register this as a reusable automation now? (it proves the ordered "
+        "steps; no extra save/check is performed)",
         default_yes=False,
     ):
-        from wizard.register import describe_checkpoints, register_automation
+        from wizard.register import (
+            describe_checkpoints,
+            prompt_unknown_state,
+            register_automation,
+        )
 
         name = _prompt("  Automation name", default="fact_automation").strip()
-        print()
-        # Answer no when the app refuses to save the record (a trial build, a
-        # read-only database): the steps are still worth keeping, and there is
-        # nothing a save check could ever confirm.
-        check_save = _prompt_yes_no(
-            "  Should a run check that Save actually saved the record?",
-            default_yes=True,
-        )
-        if not check_save:
-            print(
-                "  Save will be clicked and not checked, so a run finishes as "
-                "soon as it clicks."
-            )
         print()
         result = register_automation(
             name=name,
             config_path=config_file,
             values=live_values,
-            check_save=check_save,
+            check_save=False,
+            accept_unknown_state=prompt_unknown_state,
             authored_states=authored_states,
+            authored_matches=authored_matches,
             # A ``run`` step in the plan is proved for real, so it gets the
             # same values file every later run will be given.
             values_file=values_path,

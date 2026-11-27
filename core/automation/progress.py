@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -30,6 +31,7 @@ from core.config import project_root
 PROGRESS_SCHEMA = "automation-progress/1"
 
 OUTCOME_SAVED = "saved"
+OUTCOME_COMPLETED = "completed"
 OUTCOME_FAILED = "failed"
 OUTCOME_ABORTED = "aborted"
 
@@ -59,7 +61,7 @@ class ProgressState(BaseModel):
     updated_at: str = ""
 
     @model_validator(mode="after")
-    def _known_schema(self) -> "ProgressState":
+    def _known_schema(self) -> ProgressState:
         if self.schema_version != PROGRESS_SCHEMA:
             raise ValueError(
                 f"unsupported progress schema {self.schema_version!r}; "
@@ -219,6 +221,7 @@ class ProgressError(RuntimeError):
 
 __all__ = [
     "OUTCOME_ABORTED",
+    "OUTCOME_COMPLETED",
     "OUTCOME_FAILED",
     "OUTCOME_SAVED",
     "PROGRESS_SCHEMA",

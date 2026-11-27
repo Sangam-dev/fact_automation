@@ -11,13 +11,13 @@ both call. It owns the order that makes a resume safe, and nothing else:
    :func:`core.automation.resume.plan_resume` choose the first step that is both
    safe from here and belongs here;
 4. execute from that step, checking each step's screen before it runs and
-   writing progress after every step that finished;
-5. write the Save marker *before* clicking Save, and clear it only once the
-   save is proved - so a crash leaves evidence instead of ambiguity.
+   writing progress as soon as an action has been sent;
+5. for legacy plans, write a Save marker before the runner-owned Save; for
+   step-driven plans, finish after the explicit workflow steps without another
+   Save or a post-save check.
 
-One document, one Save. A values file may carry ``rows``: the header is typed
-once, the steps marked ``per_row`` are typed once per row, and Save is clicked
-once after the last row. Rows are never saved individually.
+Legacy plans retain one runner-owned Save after the last row. A step-driven plan
+can include its own Save and follow-up dialogs as ordered actions.
 
 No model is called anywhere in this file.
 """
@@ -39,6 +39,7 @@ from core.automation.exceptions import (
 from core.automation.model import Automation, AutomationError
 from core.automation.progress import (
     OUTCOME_ABORTED,
+    OUTCOME_COMPLETED,
     OUTCOME_FAILED,
     OUTCOME_SAVED,
     ProgressError,
@@ -79,6 +80,7 @@ from execution.verification.controls import resolve_page_target
 from execution.actions.models import FormStep
 from execution.verification.confirmation import SaveConfirmer
 from execution.workflows.runner import (
+    COMPLETED,
     FAILED,
     SAVED,
     UNCONFIRMED,
@@ -92,7 +94,14 @@ BLOCKED = "blocked"
 #: The user pressed stop; the cursor stays where it is and a re-run continues.
 STOPPED = "stopped"
 
-EXIT_CODES = {SAVED: 0, UNCONFIRMED: 1, FAILED: 1, BLOCKED: 2, STOPPED: 3}
+EXIT_CODES = {
+    SAVED: 0,
+    COMPLETED: 0,
+    UNCONFIRMED: 1,
+    FAILED: 1,
+    BLOCKED: 2,
+    STOPPED: 3,
+}
 
 #: The save button's own step id when the plan has no explicit save click.
 DEFAULT_SAVE_STEP = "save"
@@ -118,7 +127,7 @@ class AutomationRun:
 
     @property
     def ok(self) -> bool:
-        return self.status == SAVED
+        return self.status in (SAVED, COMPLETED)
 
     @property
     def exit_code(self) -> int:
@@ -325,6 +334,14 @@ def run_automation(
             name,
             f"run {item.run_id} already saved this automation's record; "
             "re-run with --restart to enter it again",
+            progress=item,
+        )
+    if item is not None and item.outcome == OUTCOME_COMPLETED:
+        return _blocked(
+            name,
+            f"run {item.run_id} already completed its explicit workflow steps; "
+            "the save result was not verified. Use --restart only if you intend "
+            "to run the steps again",
             progress=item,
         )
 
@@ -716,6 +733,23 @@ def run_automation(
             status=FAILED,
             automation=name,
             message="; ".join(problems),
+            start_index=resume.index,
+            steps_run=total_steps,
+            resume=resume,
+            progress=item,
+        )
+
+    if plan.save.mode == "steps":
+        item.finish(OUTCOME_COMPLETED, _now())
+        save_progress(item, progress_root)
+        output("  workflow steps completed; save result was not verified")
+        return AutomationRun(
+            status=COMPLETED,
+            automation=name,
+            message=(
+                "all explicit workflow steps completed; no automatic Save or "
+                "post-save check was performed"
+            ),
             start_index=resume.index,
             steps_run=total_steps,
             resume=resume,

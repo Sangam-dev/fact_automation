@@ -233,10 +233,39 @@ def _title_matches(spec: StateSpec, title: str) -> bool:
 
 
 def _identity_matches(spec: StateSpec, window: WindowView) -> bool:
-    if spec.match.auto_id:
-        if window.auto_id.strip().casefold() != spec.match.auto_id.strip().casefold():
+    expected_id = spec.match.auto_id.strip().casefold()
+    actual_id = window.auto_id.strip().casefold()
+    expected_class = spec.match.class_name.strip().casefold()
+    actual_class = window.class_name.strip().casefold()
+
+    if expected_id:
+        if actual_id:
+            if actual_id != expected_id:
+                return False
+        elif not expected_class or actual_class != expected_class:
             return False
+    if expected_class and actual_class != expected_class:
+        return False
     return _title_matches(spec, window.title)
+
+
+def _identity_evidence(spec: StateSpec, window: WindowView) -> tuple[str, ...]:
+    evidence: list[str] = []
+    if spec.match.auto_id:
+        if window.auto_id:
+            evidence.append(f"id={window.auto_id!r}")
+        else:
+            evidence.append(f"class={window.class_name!r} (auto_id unavailable)")
+    elif spec.match.class_name:
+        evidence.append(f"class={window.class_name!r}")
+    for label, value in (
+        ("title", spec.match.title_is),
+        ("title contains", spec.match.title_contains),
+        ("title ends with", spec.match.title_ends_with),
+    ):
+        if value:
+            evidence.append(f"{label}={value!r}")
+    return tuple(evidence)
 
 
 def _control_present(controls: Sequence[ControlView], need: ControlNeed) -> bool:
@@ -279,7 +308,10 @@ def _decide(window: WindowView, table: StateTable) -> _Decision:
             pending = pending or spec
             continue
         if ok:
-            return _Decision(state=spec, evidence=tuple(evidence))
+            return _Decision(
+                state=spec,
+                evidence=(*_identity_evidence(spec, window), *evidence),
+            )
     return _Decision(pending=pending)
 
 

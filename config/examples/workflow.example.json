@@ -7,7 +7,8 @@
   },
   "fields": [],
   "actions": {
-    "save_button": "Save && &Close",
+    "save_button": "Save",
+    "save_after_steps": false,
     "new_record_button": null,
     "wait_after_save_seconds": 1.0
   },
@@ -58,6 +59,14 @@
           "{values_file}"
         ],
         "timeout_seconds": 900.0
+      },
+      {
+        "action": "click",
+        "button": "Save && &Close"
+      },
+      {
+        "action": "click",
+        "button": "btnOk"
       }
     ],
     "pause_after_click_seconds": 0.5
@@ -75,7 +84,9 @@
     "success_region": null,
     "error_region": null,
     "success_pattern": "",
-    "error_patterns": []
+    "error_patterns": [],
+    "verifier": "none",
+    "footprint": []
   },
   "safety": {
     "stop_hotkey": "alt+t",

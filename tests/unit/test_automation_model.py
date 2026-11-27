@@ -67,6 +67,28 @@ def test_to_config_hands_the_plan_to_the_existing_runner() -> None:
     assert isinstance(steps[1], FillStep) and steps[1].key == "customer"
 
 
+def test_step_driven_save_mode_keeps_save_clicks_and_disables_auto_save() -> None:
+    data = sample(
+        save={"mode": "steps", "button": "Save", "check": False, "verifier": "none"}
+    )
+    data["steps"].append(
+        {
+            "id": "03-save-close",
+            "action": "click",
+            "button": "Save",
+            "checkpoint": {"state": "05_add", "resume": "replay"},
+        }
+    )
+
+    config = Automation.model_validate(data).to_config()
+
+    assert config.actions.save_after_steps is False
+    assert [step.button for step in config.workflow.steps if isinstance(step, ClickStep)] == [
+        "Add",
+        "Save",
+    ]
+
+
 def test_to_config_keeps_optional_steps_optional() -> None:
     data = sample()
     data["steps"][0]["optional"] = True

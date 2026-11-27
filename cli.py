@@ -455,7 +455,7 @@ def run_form(
     from desktop.uia.uia import UIAError
     from desktop.windows.window import WindowError
     from execution.verification.confirmation import GeminiTextReader, TextConfirmation
-    from execution.workflows.runner import SAVED, load_values, run_workflow
+    from execution.workflows.runner import COMPLETED, SAVED, load_values, run_workflow
 
     load_env(env_path)
 
@@ -513,7 +513,9 @@ def run_form(
             f"{len(config.fields)} declared field(s)"
         )
         print(f"Values: {values_path}")
-        if verifier == "none":
+        if not config.actions.save_after_steps:
+            print("Save handling: explicit workflow steps; no post-save check")
+        elif verifier == "none":
             print("Save check: none - the screen is not read after Save")
         elif verifier == "row":
             print("Save check: local window text (no AI calls)")
@@ -532,9 +534,11 @@ def run_form(
         print(f"Outcome: {outcome.status} ({outcome.record_label})")
         if outcome.error:
             print(f"  {outcome.error}")
+        for message in outcome.messages:
+            print(f"  {message}")
         for shot in outcome.screenshots:
             print(f"  evidence: {shot}")
-        return 0 if outcome.status == SAVED else 1
+        return 0 if outcome.status in (SAVED, COMPLETED) else 1
     except (
         FactError,
         WindowError,
@@ -612,7 +616,12 @@ def run_automation_command(
         return 2
     if rows:
         say(
-            f"  one document: {len(rows)} line row(s), saved once at the end"
+            f"  one document: {len(rows)} line row(s), "
+            + (
+                "save/dialog actions are workflow steps"
+                if plan.save.mode == "steps"
+                else "saved once at the end"
+            )
         )
 
     lock = RunLock()
@@ -700,7 +709,12 @@ def run_register(
     from desktop.uia.uia import UIAError
     from desktop.windows.window import WindowError
     from execution.workflows.runner import load_values
-    from wizard.register import REFUSED, describe_checkpoints, register_automation
+    from wizard.register import (
+        REFUSED,
+        describe_checkpoints,
+        prompt_unknown_state,
+        register_automation,
+    )
 
     load_env(env_path)
 
@@ -735,7 +749,10 @@ def run_register(
             on_state=_state_printer(labels),
         )
         print(f"Registering {name!r} from {config_path}")
-        print("  the proof pass runs the steps once and clicks Save once")
+        if config.actions.save_after_steps:
+            print("  the proof pass runs the steps once and clicks Save once")
+        else:
+            print("  the proof pass runs the explicit workflow steps; no extra Save/check")
         controller.start()
 
         result = register_automation(
@@ -746,6 +763,7 @@ def run_register(
             # the automation will be given when it is run later.
             values_file=values_path,
             check_save=check_save,
+            accept_unknown_state=prompt_unknown_state,
             write=not dry_run,
         )
     except (
@@ -767,12 +785,15 @@ def run_register(
         print("Checkpoints proved by the run:")
         for line in describe_checkpoints(result.automation):
             print(f"  {line}")
-        check = (
-            f"{result.automation.save.verifier} check"
-            if result.automation.save.check
-            else "not checked"
-        )
-        print(f"  save: {result.automation.save.button!r} ({check})")
+        if result.automation.save.mode == "steps":
+            print("  save: explicit workflow steps; result not checked")
+        else:
+            check = (
+                f"{result.automation.save.verifier} check"
+                if result.automation.save.check
+                else "not checked"
+            )
+            print(f"  save: {result.automation.save.button!r} ({check})")
     if result.path is not None:
         print(f"  automation: {result.path}")
     if result.launcher is not None:

@@ -55,6 +55,7 @@ from execution.verification.search import find_appended_row
 logger = logging.getLogger(__name__)
 
 SAVED = "saved"
+COMPLETED = "completed"
 UNCONFIRMED = "unconfirmed"
 FAILED = "failed"
 
@@ -88,7 +89,7 @@ class ExecutionOutcome:
 
     @property
     def ok(self) -> bool:
-        return self.status == SAVED
+        return self.status in (SAVED, COMPLETED)
 
 
 def _format_value(value: Any) -> str:
@@ -360,7 +361,7 @@ def run_workflow(
 
     for attempt in range(1, max_attempts + 1):
         if controller is not None and not controller.check():
-            raise RunnerAborted("stopped before the record was saved")
+            raise RunnerAborted("stopped before the workflow completed")
         output(
             f"{record_label}: attempt {attempt}/{max_attempts} "
             f"({len(workflow.steps)} step(s))"
@@ -430,8 +431,18 @@ def run_workflow(
                 status=FAILED,
                 record_label=record_label,
                 attempts=attempt,
-                error=f"step plan failed before Save: {message}",
+                error=f"workflow step plan failed: {message}",
                 screenshots=tuple(screenshots),
+            )
+
+        if not config.actions.save_after_steps:
+            return ExecutionOutcome(
+                status=COMPLETED,
+                record_label=record_label,
+                attempts=attempt,
+                messages=(
+                    "workflow steps completed; save result was not verified",
+                ),
             )
 
         if confirm_each:
@@ -495,6 +506,7 @@ def run_workflow(
 
 
 __all__ = [
+    "COMPLETED",
     "FAILED",
     "SAVED",
     "UNCONFIRMED",

@@ -23,6 +23,7 @@ from execution.actions.engine import PlanResult
 from execution.verification.confirmation import CONFIRMED, ConfirmationResult
 from execution.workflows.automation_runner import (
     BLOCKED,
+    COMPLETED,
     DEFAULT_SAVE_STEP,
     FAILED,
     SAVED,
@@ -274,6 +275,62 @@ def test_starting_on_a_form_keeps_its_window_for_initial_attach(registered) -> N
     assert run.status == SAVED
     assert attached["expected_state"] == "05_add"
     assert attached["expected_handle"] == 42
+
+
+def test_step_driven_save_clicks_finish_without_runner_save(roots) -> None:
+    automations, progress = roots
+    explicit_steps = [
+        {
+            "id": "01-open",
+            "action": "click",
+            "button": "&Add",
+            "checkpoint": {"state": "04_view", "resume": "replay"},
+        },
+        {
+            "id": "02-save-close",
+            "action": "click",
+            "button": "Save & Close",
+            "checkpoint": {"state": "05_add", "resume": "replay"},
+        },
+        {
+            "id": "03-acknowledge",
+            "action": "click",
+            "button": "OK",
+            "checkpoint": {"state": "05_add", "resume": "replay"},
+        },
+    ]
+    registry.save(
+        Automation.model_validate(
+            payload(
+                steps=explicit_steps,
+                save={
+                    "mode": "steps",
+                    "button": "Save",
+                    "check": False,
+                    "verifier": "none",
+                },
+            )
+        ),
+        automations,
+    )
+    screen = Screen("04_view")
+    executor = Executor(screen, states=["04_view", "05_add", "05_add"])
+    saver = Saver()
+
+    run, _executor, _saver, _clear = go(
+        roots,
+        screen=screen,
+        executor=executor,
+        saver=saver,
+        states=("04_view", "05_add"),
+    )
+
+    assert run.status == COMPLETED
+    assert run.ok
+    assert run.steps_run == 3
+    assert saver.called is False
+    assert run.progress is not None
+    assert run.progress.outcome == store.OUTCOME_COMPLETED
 
 
 def test_a_fresh_run_saves_the_record(registered) -> None:

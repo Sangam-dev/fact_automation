@@ -205,6 +205,9 @@ class SaveSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    #: ``after_steps`` preserves the legacy runner-owned Save. ``steps`` means
+    #: the workflow contains the complete save/dialog click sequence itself.
+    mode: Literal["after_steps", "steps"] = "after_steps"
     button: str = "Save"
     #: Whether a run checks that the record actually landed. Turned off for an
     #: app whose save cannot be proved (a trial that refuses to write): the run
@@ -279,15 +282,15 @@ class Automation(BaseModel):
                 + ", ".join(repr(name) for name in dict.fromkeys(undeclared))
             )
 
-        # Save is clicked once, by the runner, after the last step and with its
-        # result written ahead. A plan that also clicks it would save twice.
+        # Legacy plans save once after their steps. In step-driven mode, the
+        # click sequence is the save behavior, so Save buttons are ordinary steps.
         double_save = [
             step.id
             for step in self.steps
             if step.action in ("click", "double_click")
             and step.button
             and step.button.casefold() == self.save.button.casefold()
-        ]
+        ] if self.save.mode == "after_steps" else []
         if double_save:
             raise ValueError(
                 "step(s) click the save button "
@@ -438,7 +441,10 @@ class Automation(BaseModel):
             {
                 "app": self.app.model_dump(),
                 "fields": [item.model_dump() for item in self.fields],
-                "actions": {"save_button": self.save.button},
+                "actions": {
+                    "save_button": self.save.button,
+                    "save_after_steps": self.save.mode == "after_steps",
+                },
                 "workflow": {"steps": steps},
                 "confirmation": {
                     "verifier": self.save.verifier,

@@ -9,6 +9,7 @@
       "label": "01_login",
       "match": {
         "auto_id": "frmLogin",
+        "class_name": "WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
         "title_contains": "Welcome to FACT ERP.NG",
         "require": [],
         "forbid": []
@@ -102,6 +103,18 @@
       "provisional": true,
       "samples": 1,
       "control_count": 266
+    },
+    {
+      "id": "cannot_save",
+      "label": "Cannot Save",
+      "match": {
+        "auto_id": "frmMessageBox",
+        "require": [],
+        "forbid": []
+      },
+      "provisional": true,
+      "samples": 1,
+      "control_count": 7
     }
   ]
 }

@@ -649,6 +649,10 @@ def execute_form_steps(
             if pause_after_click > 0:
                 sleep(pause_after_click)
             output(f"  step {index}: {action.replace('_', '-')} {label!r}")
+            # The input was sent successfully. Record it before reading the next
+            # screen so an unexpected modal cannot make a Save click replayable.
+            if on_step is not None:
+                on_step(index, step)
             try:
                 inspection = screen_when_drawn(settle_seconds)
             except UIAError as exc:
@@ -657,8 +661,6 @@ def execute_form_steps(
                     f"clicking {label!r}: {exc}"
                 )
                 break
-            if on_step is not None:
-                on_step(index, step)
             continue
 
         if delay > 0:

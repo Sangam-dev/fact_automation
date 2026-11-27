@@ -69,6 +69,8 @@ class MatchSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     auto_id: str = ""
+    #: Optional Win32 window-class check; can identify a window if UIA omits its id.
+    class_name: str = ""
     title_is: str | None = None
     title_contains: str | None = None
     title_ends_with: str | None = None
@@ -96,6 +98,8 @@ class MatchSpec(BaseModel):
         parts: list[str] = []
         if self.auto_id:
             parts.append(f"auto_id {self.auto_id!r}")
+        if self.class_name:
+            parts.append(f"class {self.class_name!r}")
         for label, value in (
             ("title", self.title_is),
             ("title contains", self.title_contains),

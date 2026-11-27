@@ -11,8 +11,15 @@ import pytest
 from core.automation import registry
 from core.automation.model import Automation
 from core.config import AgentConfig
-from desktop.state.recognizer import CLOSED, POPUP, StateMatch
-from desktop.state.states import StateTable
+from desktop.state.recognizer import (
+    CLOSED,
+    POPUP,
+    ControlView,
+    Observation,
+    StateMatch,
+    WindowView,
+)
+from desktop.state.states import MatchSpec, StateSpec, StateTable
 from execution.actions.engine import PlanResult
 from execution.verification.confirmation import CONFIRMED
 from execution.workflows.runner import SaveResult
@@ -25,6 +32,7 @@ from wizard.register import (
     assign_checkpoints,
     describe_checkpoints,
     draft_automation,
+    prompt_unknown_state,
     register_automation,
 )
 
@@ -347,6 +355,45 @@ def test_progress_wait_survives_registration_and_runner_conversion(
     assert click.wait_for_progress.stable_reads == 2
 
 
+def test_explicit_save_and_dialog_steps_are_registered_without_a_second_save(
+    tmp_path: Path,
+) -> None:
+    data = workflow()
+    data["actions"]["save_after_steps"] = False
+    data["workflow"]["steps"] = [
+        {"action": "click", "button": "&Add"},
+        {"action": "fill", "key": "customer"},
+        {"action": "click", "button": "Save & Close"},
+        {"action": "click", "button": "OK"},
+        {"action": "click", "button": "Cancel"},
+    ]
+    path = tmp_path / "workflow-explicit-save.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    save = Save()
+    states = ["04_view", "05_add", "05_add", "05_add", "05_add"]
+    executor = Executor(states=states)
+
+    result = go(
+        tmp_path,
+        config_path=path,
+        save=save,
+        executor=executor,
+        states=("04_view", "05_add"),
+    )
+
+    assert result.status == REGISTERED
+    assert save.calls == 0
+    assert result.automation is not None
+    assert result.automation.save.mode == "steps"
+    assert result.automation.save.check is False
+    assert [step.button for step in result.automation.steps if step.button] == [
+        "&Add",
+        "Save & Close",
+        "OK",
+        "Cancel",
+    ]
+
+
 def test_the_registered_plan_is_runnable_by_the_runner(tmp_path: Path) -> None:
     result = go(tmp_path)
     assert result.automation is not None
@@ -372,6 +419,139 @@ def test_registering_twice_keeps_the_previous_version(tmp_path: Path) -> None:
 
 
 # ----------------------------------------------------------------- refusals --
+def test_registration_can_name_and_accept_an_unknown_fact_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class UnknownThenNamedScreen:
+        state = "POPUP"
+
+        def __call__(self) -> StateMatch:
+            if self.state == "POPUP":
+                return StateMatch(
+                    state_id="POPUP",
+                    window=WindowView(title="FACT message", handle=123),
+                )
+            return StateMatch(state_id=self.state)
+
+    screen = UnknownThenNamedScreen()
+
+    def accept(_match, *, table, output):
+        screen.state = "save_dialog"
+        return StateSpec(
+            id="save_dialog",
+            label="Save dialog",
+            match=MatchSpec(title_is="FACT message"),
+        )
+
+    monkeypatch.setattr(
+        "wizard.register.save_state_table",
+        lambda _table: tmp_path / "states.json",
+    )
+    executor = Executor(screen, states=["save_dialog", "05_add"])
+    result = go(
+        tmp_path,
+        screen=screen,
+        executor=executor,
+        states=("05_add",),
+        accept_unknown_state=accept,
+    )
+
+    assert result.status == REGISTERED
+    assert result.automation is not None
+    assert result.automation.steps[0].checkpoint.state == "save_dialog"
+
+
+def test_unknown_window_recheck_does_not_prompt_for_registered_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = StateTable.model_validate(
+        {
+            "process": "FACTERPNG.exe",
+            "states": [
+                {
+                    "id": "01_login",
+                    "match": {
+                        "auto_id": "frmLogin",
+                        "title_contains": "Welcome to FACT ERP.NG",
+                    },
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(
+        "wizard.register.observe",
+        lambda process, scan_handles: Observation(
+            process=process,
+            windows=(
+                WindowView(
+                    title="Welcome to FACT ERP.NG",
+                    auto_id="frmLogin",
+                    handle=123,
+                ),
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda *_args, **_kwargs: pytest.fail("must not ask to register a known state"),
+    )
+    messages: list[str] = []
+    current = StateMatch(
+        state_id=POPUP,
+        window=WindowView(title="Welcome to FACT ERP.NG", handle=123),
+    )
+
+    result = prompt_unknown_state(current, table=table, output=messages.append)
+
+    assert result is None
+    assert any("matched registered state '01_login'" in line for line in messages)
+
+
+def test_registration_names_authored_unknown_screens_before_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authored_popup = StateMatch(
+        state_id=POPUP,
+        window=WindowView(
+            title="FACT message",
+            class_name="Win32Dialog",
+            handle=321,
+            controls=(ControlView(type="Button", name="OK"),),
+        ),
+    )
+    calls = []
+
+    def accept(_match, *, table, output):
+        calls.append("prompted")
+        return StateSpec(
+            id="save_message",
+            label="Save message",
+            match=MatchSpec(
+                title_is="FACT message",
+                require=[{"name": "OK"}],
+            ),
+        )
+
+    monkeypatch.setattr(
+        "wizard.register.save_state_table",
+        lambda _table: tmp_path / "states.json",
+    )
+    executor = Executor(states=["save_message", "05_add"])
+    result = go(
+        tmp_path,
+        executor=executor,
+        authored_states=[None, "05_add"],
+        authored_matches=[authored_popup, None],
+        accept_unknown_state=accept,
+        states=("04_view", "05_add"),
+    )
+
+    assert result.status == REGISTERED
+    assert calls == ["prompted"]
+    assert result.automation is not None
+    assert result.automation.steps[0].checkpoint.state == "save_message"
+
+
 def test_an_unknown_opening_screen_is_refused(tmp_path: Path) -> None:
     result = go(tmp_path, screen=Screen(CLOSED))
 
