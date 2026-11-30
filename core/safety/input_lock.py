@@ -156,6 +156,8 @@ class InputLock:
         self._on_action = on_action
         self._tag = tag
         self._blocking = True
+        self._allowed_window: int | None = None
+        self._allowed_window_lock = threading.Lock()
         self._pressed: set[int] = set()
         self._releases: set[int] = set()
         self._thread: threading.Thread | None = None
@@ -202,6 +204,62 @@ class InputLock:
         """Switch between blocking and passthrough without removing hooks."""
         self._blocking = bool(blocking)
         logger.info("input lock blocking=%s", self._blocking)
+
+    def allow_window(self, handle: int | None) -> None:
+        """Allow ordinary input only when it targets one top-level window."""
+        if handle is None:
+            with self._allowed_window_lock:
+                self._allowed_window = None
+            return
+        try:
+            import win32con
+            import win32gui
+
+            root = win32gui.GetAncestor(int(handle), win32con.GA_ROOT) or int(handle)
+            if not win32gui.IsWindow(root):
+                raise InputLockError("the dialog window is no longer available")
+        except InputLockError:
+            raise
+        except Exception as exc:
+            raise InputLockError(
+                f"could not identify the allowed dialog window: {exc}"
+            ) from exc
+        with self._allowed_window_lock:
+            self._allowed_window = int(root)
+
+    def _allowed_window_handle(self) -> int | None:
+        with self._allowed_window_lock:
+            return self._allowed_window
+
+    def _mouse_targets_allowed_window(self, point: tuple[int, int]) -> bool:
+        allowed = self._allowed_window_handle()
+        if allowed is None:
+            return False
+        try:
+            import win32con
+            import win32gui
+
+            target = win32gui.WindowFromPoint(point)
+            root = win32gui.GetAncestor(target, win32con.GA_ROOT) or target
+            return int(root) == allowed
+        except Exception:
+            logger.debug("could not identify the mouse target window", exc_info=True)
+            return False
+
+    def _keyboard_targets_allowed_window(self) -> bool:
+        allowed = self._allowed_window_handle()
+        if allowed is None:
+            return False
+        try:
+            import win32con
+            import win32gui
+
+            foreground = win32gui.GetForegroundWindow()
+            root = win32gui.GetAncestor(foreground, win32con.GA_ROOT) or foreground
+            return int(root) == allowed
+        except Exception:
+            logger.debug("could not identify the keyboard target window", exc_info=True)
+            return False
 
     def stop(self, timeout: float = 5.0) -> None:
         """Remove the hooks and stop the hook thread."""
@@ -297,7 +355,11 @@ class InputLock:
             except Exception:
                 logger.exception("hotkey action failed")
 
-        if allow or (action is None and not self._blocking):
+        if allow:
+            return self._call_next(n_code, w_param, l_param)
+        if action is not None:
+            return 1
+        if not self._blocking or self._keyboard_targets_allowed_window():
             return self._call_next(n_code, w_param, l_param)
         return 1
 
@@ -314,7 +376,11 @@ class InputLock:
             logger.exception("mouse hook failed; allowing the event")
             return self._call_next(n_code, w_param, l_param)
 
-        if tagged or not self._blocking:
+        if (
+            tagged
+            or not self._blocking
+            or self._mouse_targets_allowed_window((int(info.pt.x), int(info.pt.y)))
+        ):
             return self._call_next(n_code, w_param, l_param)
         return 1
 

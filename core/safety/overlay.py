@@ -134,6 +134,13 @@ class StatusOverlay:
                 self._root.destroy()
             return
 
+        if self._root is not None and state == "prompt":
+            self._root.withdraw()
+            self._root.after(100, self._poll)
+            return
+        if self._root is not None and self._root.state() == "withdrawn":
+            self._root.deiconify()
+
         stop = self._labels.get("stop", "Alt+T")
         pause = self._labels.get("pause", "Alt+P")
         resume = self._labels.get("resume", "Alt+R")

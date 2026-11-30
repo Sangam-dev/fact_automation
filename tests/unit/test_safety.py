@@ -23,7 +23,7 @@ from core.safety.hotkeys import (
     hotkeys_from_config,
     parse_hotkey,
 )
-from core.safety.input_lock import keyboard_decision
+from core.safety.input_lock import InputLock, keyboard_decision
 from core.safety.watchdog import Watchdog
 
 HOTKEYS = hotkeys_from_config(SafetyConfig())
@@ -179,6 +179,7 @@ class FakeLock:
         self.blocking = False
         self.starts = 0
         self.stops = 0
+        self.allowed_window: int | None = None
 
     def start(self, blocking: bool = True) -> None:
         self.active = True
@@ -187,6 +188,9 @@ class FakeLock:
 
     def set_blocking(self, blocking: bool) -> None:
         self.blocking = blocking
+
+    def allow_window(self, handle: int | None) -> None:
+        self.allowed_window = handle
 
     def stop(self) -> None:
         self.active = False
@@ -258,6 +262,55 @@ def test_controller_start_pause_resume_stop() -> None:
     assert watchdog.stops == 1
 
     controller.close()
+
+
+def test_dialog_input_is_scoped_and_does_not_count_as_pause() -> None:
+    controller, lock, overlay, _watchdog = _controller()
+    controller.start()
+
+    with controller.allow_dialog_input(1234):
+        assert controller.running
+        assert controller.pause_count == 0
+        assert lock.blocking
+        assert lock.allowed_window == 1234
+        assert overlay.states[-1] == ("prompt", "")
+
+    assert controller.running
+    assert controller.pause_count == 0
+    assert lock.blocking
+    assert lock.allowed_window is None
+    assert overlay.states[-1] == ("running", "")
+    controller.close()
+
+
+def test_dialog_allowlist_matches_only_the_target_top_level_window(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    roots = {100: 42, 200: 84}
+    cursor_target = [100]
+    foreground = [100]
+    fake_gui = SimpleNamespace(
+        GetAncestor=lambda handle, _flag: roots.get(handle, handle),
+        IsWindow=lambda _handle: True,
+        WindowFromPoint=lambda _point: cursor_target[0],
+        GetForegroundWindow=lambda: foreground[0],
+    )
+    monkeypatch.setitem(sys.modules, "win32gui", fake_gui)
+    monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(GA_ROOT=2))
+
+    lock = InputLock(HOTKEYS, lambda _action: None)
+    lock.allow_window(100)
+    assert lock._allowed_window_handle() == 42
+    assert lock._mouse_targets_allowed_window((50, 50))
+    assert lock._keyboard_targets_allowed_window()
+
+    cursor_target[0] = 200
+    foreground[0] = 200
+    assert not lock._mouse_targets_allowed_window((50, 50))
+    assert not lock._keyboard_targets_allowed_window()
+    lock.allow_window(None)
+    assert lock._allowed_window_handle() is None
 
 
 def test_every_pause_is_counted_so_a_resume_can_be_seen() -> None:

@@ -19,8 +19,11 @@ from core.config import AgentConfig
 from core.runtime.errors import RunnerAborted
 from desktop.state.recognizer import CLOSED, StateMatch, WindowView
 from desktop.state.states import StateTable
+from desktop.types import Rect, UIACandidate, WindowInfo
+from desktop.uia.uia import UIAInspection
 from execution.actions.engine import PlanResult
 from execution.verification.confirmation import CONFIRMED, ConfirmationResult
+from execution.workflows import automation_runner
 from execution.workflows.automation_runner import (
     BLOCKED,
     COMPLETED,
@@ -214,6 +217,7 @@ def go(
     saver: Any = None,
     clear: ClearForm | None = None,
     attach_fn: Any = None,
+    inspect_fn: Any = None,
     values: dict | None = None,
     states: tuple[str, ...] = ("04_view", "05_add"),
     **options: Any,
@@ -233,7 +237,7 @@ def go(
         table=table(*states),
         detector=screen,
         attach=attach_fn or (lambda config, **kwargs: object()),
-        inspect=lambda window: object(),
+        inspect=inspect_fn or (lambda window: object()),
         clear_form=clear,
         execute=executor,
         save_call=saver,
@@ -275,6 +279,233 @@ def test_starting_on_a_form_keeps_its_window_for_initial_attach(registered) -> N
     assert run.status == SAVED
     assert attached["expected_state"] == "05_add"
     assert attached["expected_handle"] == 42
+
+
+@pytest.mark.parametrize("exact_notice", [True, False])
+def test_idle_timeout_recovery_requires_exact_notice_and_login(
+    roots, monkeypatch, exact_notice: bool
+) -> None:
+    automations, _progress = roots
+    registry.save(
+        Automation.model_validate(
+            payload(
+                steps=[
+                    {
+                        "id": "01-login",
+                        "action": "click",
+                        "button": "btnLogin",
+                        "checkpoint": {"state": "01_login", "resume": "replay"},
+                    }
+                ]
+            )
+        ),
+        automations,
+    )
+    dialog_rect = Rect(0, 0, 1000, 800)
+    dialog = WindowInfo(
+        handle=42,
+        title="Message Box",
+        process_name="FACTERPNG.exe",
+        class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+        rect=dialog_rect,
+        client_rect=dialog_rect,
+        dpi=96,
+    )
+    body = (
+        "You have been Logged Out Automatically as a Security Precaution. "
+        "No activity was detected from your User Name for 10 Minutes. "
+        "Click OK and Log into FACT ERP.NG again."
+        if exact_notice
+        else "An unrelated FACT Message Box"
+    )
+    inspection = UIAInspection(
+        window=dialog,
+        candidates=(
+            UIACandidate(
+                candidate_id="W1",
+                name=body,
+                control_type="Text",
+                automation_id="lblDetail",
+                class_name="",
+                rect=Rect(100, 100, 900, 600),
+                value="",
+                enabled=True,
+            ),
+            UIACandidate(
+                candidate_id="W2",
+                name="",
+                control_type="Pane",
+                automation_id="btnOk",
+                class_name="",
+                rect=Rect(400, 700, 600, 750),
+                value="",
+                enabled=True,
+            ),
+        ),
+        _controls={},
+    )
+
+    class TimeoutScreen(Screen):
+        dismissed = False
+
+        def __call__(self) -> StateMatch:
+            self.calls += 1
+            if not self.dismissed:
+                return StateMatch(
+                    state_id="cannot_save",
+                    window=WindowView(
+                        title="Message Box", auto_id="frmMessageBox", handle=42
+                    ),
+                )
+            return StateMatch(
+                state_id="01_login",
+                window=WindowView(title="Welcome to FACT ERP.NG", handle=43),
+            )
+
+    screen = TimeoutScreen("cannot_save")
+    clicked = []
+
+    def click(x, y, owner, **kwargs):
+        clicked.append((x, y, owner, kwargs))
+        screen.dismissed = True
+
+    monkeypatch.setattr(automation_runner, "click_checked", click)
+    executor = Executor(screen, states=["01_login"])
+    run, _executor, _saver, _clear = go(
+        roots,
+        screen=screen,
+        executor=executor,
+        states=("01_login", "cannot_save"),
+        attach_fn=lambda _config, **_kwargs: dialog,
+        inspect_fn=lambda _window: inspection,
+    )
+
+    if exact_notice:
+        assert run.status == SAVED
+        assert clicked == [(500, 725, dialog, {"require_foreground": True})]
+    else:
+        assert run.status == BLOCKED
+        assert not clicked
+        assert not executor.called
+
+
+@pytest.mark.parametrize("choice", [None, False, True])
+def test_idle_timeout_with_progress_requires_explicit_restart_choice(
+    registered, monkeypatch, choice: bool | None
+) -> None:
+    automations, progress_root = registered
+    login_plan = Automation.model_validate(
+        payload(
+            steps=[
+                {
+                    "id": "01-login",
+                    "action": "click",
+                    "button": "btnLogin",
+                    "checkpoint": {"state": "01_login", "resume": "replay"},
+                }
+            ]
+        )
+    )
+    registry.save(login_plan, automations)
+    item = store.new_progress(NAME, VALUES)
+    item.mark_step(0, "01-login")
+    save(progress_root, item)
+
+    dialog_rect = Rect(0, 0, 1000, 800)
+    dialog = WindowInfo(
+        handle=42,
+        title="Message Box",
+        process_name="FACTERPNG.exe",
+        class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+        rect=dialog_rect,
+        client_rect=dialog_rect,
+        dpi=96,
+    )
+    inspection = UIAInspection(
+        window=dialog,
+        candidates=(
+            UIACandidate(
+                candidate_id="W1",
+                name=(
+                    "You have been Logged Out Automatically as a Security Precaution. "
+                    "No activity was detected from your User Name for 10 Minutes. "
+                    "Click OK and Log into FACT ERP.NG again."
+                ),
+                control_type="Text",
+                automation_id="lblDetail",
+                class_name="",
+                rect=Rect(100, 100, 900, 600),
+                value="",
+                enabled=True,
+            ),
+            UIACandidate(
+                candidate_id="W2",
+                name="OK",
+                control_type="Button",
+                automation_id="btnOk",
+                class_name="",
+                rect=Rect(400, 700, 600, 750),
+                value="",
+                enabled=True,
+            ),
+        ),
+        _controls={},
+    )
+
+    class TimeoutScreen(Screen):
+        dismissed = False
+
+        def __call__(self) -> StateMatch:
+            if self.dismissed:
+                return StateMatch(
+                    state_id="01_login",
+                    window=WindowView(title="Welcome to FACT ERP.NG", handle=43),
+                )
+            return StateMatch(
+                state_id="cannot_save",
+                window=WindowView(
+                    title="Message Box", auto_id="frmMessageBox", handle=42
+                ),
+            )
+
+    screen = TimeoutScreen("cannot_save")
+    clicked = []
+
+    def click(*args, **kwargs):
+        clicked.append((args, kwargs))
+        screen.dismissed = True
+
+    monkeypatch.setattr(automation_runner, "click_checked", click)
+    executor = Executor(screen, states=["01_login"])
+    callback = None if choice is None else lambda: choice
+    run, _executor, _saver, _clear = go(
+        (automations, progress_root),
+        screen=screen,
+        executor=executor,
+        states=("01_login", "cannot_save"),
+        attach_fn=lambda _config, **_kwargs: dialog,
+        inspect_fn=lambda _window: inspection,
+        confirm_timeout_restart=callback,
+    )
+
+    if choice is True:
+        assert run.status == SAVED
+        assert len(clicked) == 1
+        assert executor.called
+        assert executor.start_index == 0
+        assert store.load_progress(NAME, progress_root).outcome == store.OUTCOME_SAVED
+    else:
+        assert run.status == BLOCKED
+        assert not clicked
+        assert not executor.called
+        current = store.load_progress(NAME, progress_root)
+        assert current is not None
+        assert current.cursor == 1
+        assert (
+            "restart confirmation dialog is available" in run.message
+            if choice is None
+            else "restart was declined" in run.message
+        )
 
 
 def test_step_driven_save_clicks_finish_without_runner_save(roots) -> None:

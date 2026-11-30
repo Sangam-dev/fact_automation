@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -9,32 +10,17 @@ from api.api import SALES_ORDER_AUTOMATION, create_app
 from api.jobs import JobStore
 
 
-API_KEY = "test-api-key"
-PAYLOAD = {
-    "header": {
-        "proforma_no": "TEST",
-        "customer_order_no": "2222",
-        "currency": "NPR",
-        "customer_code": "CE-CUS2542",
-        "salesman_code": "1534",
-    },
-    "lines": [
-        {"product_code": "BRM-003", "quantity": 1000, "rate": 100},
-    ],
-}
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PAYLOAD = json.loads(
+    (PROJECT_ROOT / "data" / "data.json").read_text(encoding="utf-8")
+)
 
 
 def make_client(tmp_path):
     store = JobStore(tmp_path / "runs.sqlite3")
-    app = create_app(job_store=store, api_key=API_KEY)
+    app = create_app(job_store=store)
     return TestClient(app), store
 
-
-def auth_headers(idempotency_key: str = "event-001") -> dict[str, str]:
-    return {
-        "X-API-Key": API_KEY,
-        "Idempotency-Key": idempotency_key,
-    }
 
 
 def test_health_reports_worker_presence(tmp_path):
@@ -54,9 +40,7 @@ def test_health_reports_worker_presence(tmp_path):
 def test_sales_order_is_validated_and_queued(tmp_path):
     client, store = make_client(tmp_path)
 
-    response = client.post(
-        "/api/v1/sales-orders", json=PAYLOAD, headers=auth_headers()
-    )
+    response = client.post("/api/v1/sales-orders", json=PAYLOAD)
 
     assert response.status_code == 202
     accepted = response.json()
@@ -66,64 +50,56 @@ def test_sales_order_is_validated_and_queued(tmp_path):
     assert record is not None
     assert record.status == "queued"
 
-    status_response = client.get(
-        f"/api/v1/runs/{accepted['run_id']}",
-        headers={"X-API-Key": API_KEY},
-    )
+    status_response = client.get(f"/api/v1/runs/{accepted['run_id']}")
     assert status_response.status_code == 200
     assert status_response.json()["run_id"] == accepted["run_id"]
 
 
-def test_same_idempotency_key_returns_same_run(tmp_path):
+def test_each_submission_creates_a_distinct_run_without_a_key(tmp_path):
     client, _ = make_client(tmp_path)
-    headers = auth_headers("event-retry-1")
 
-    first = client.post("/api/v1/sales-orders", json=PAYLOAD, headers=headers)
-    second = client.post("/api/v1/sales-orders", json=PAYLOAD, headers=headers)
+    first = client.post("/api/v1/sales-orders", json=PAYLOAD)
+    second = client.post("/api/v1/sales-orders", json=PAYLOAD)
 
     assert first.status_code == second.status_code == 202
-    assert first.json()["run_id"] == second.json()["run_id"]
+    assert first.json()["run_id"] != second.json()["run_id"]
 
 
-def test_reusing_idempotency_key_for_different_data_is_conflict(tmp_path):
-    client, _ = make_client(tmp_path)
-    changed = {
-        **PAYLOAD,
-        "lines": [{"product_code": "BRM-003", "quantity": 2000, "rate": 100}],
-    }
-
-    first = client.post(
-        "/api/v1/sales-orders", json=PAYLOAD, headers=auth_headers("event-reuse")
-    )
-    second = client.post(
-        "/api/v1/sales-orders", json=changed, headers=auth_headers("event-reuse")
-    )
-
-    assert first.status_code == 202
-    assert second.status_code == 409
-
-
-def test_api_key_is_required(tmp_path):
+def test_openapi_does_not_require_an_idempotency_header(tmp_path):
     client, _ = make_client(tmp_path)
 
-    response = client.post(
-        "/api/v1/sales-orders",
-        json=PAYLOAD,
-        headers={"Idempotency-Key": "event-no-auth"},
+    operation = client.get("/openapi.json").json()["paths"][
+        "/api/v1/sales-orders"
+    ]["post"]
+
+    assert not any(
+        parameter.get("in") == "header"
+        for parameter in operation.get("parameters", [])
     )
 
-    assert response.status_code == 401
 
 
 def test_invalid_payload_is_rejected_before_queueing(tmp_path):
     client, store = make_client(tmp_path)
     invalid = {**PAYLOAD, "unexpected": "not allowed"}
 
-    response = client.post(
-        "/api/v1/sales-orders", json=invalid, headers=auth_headers("event-invalid")
-    )
+    response = client.post("/api/v1/sales-orders", json=invalid)
 
     assert response.status_code == 422
+    assert not store.db_path.exists()
+
+
+def test_unused_header_fields_are_rejected(tmp_path):
+    client, store = make_client(tmp_path)
+
+    for field in ("proforma_no", "customer_order_no", "salesman_code"):
+        invalid = {
+            **PAYLOAD,
+            "header": {**PAYLOAD["header"], field: "not-used"},
+        }
+        response = client.post("/api/v1/sales-orders", json=invalid)
+        assert response.status_code == 422
+
     assert not store.db_path.exists()
 
 
@@ -138,7 +114,7 @@ def test_worker_claim_and_completion_clear_queued_payload(tmp_path):
     assert claimed is not None
     assert claimed.record.run_id == record.run_id
     assert claimed.record.status == "running"
-    assert '"proforma_no":"TEST"' in claimed.payload_json
+    assert '"customer_code":"CE-1008"' in claimed.payload_json
 
     store.complete_run(
         record.run_id,

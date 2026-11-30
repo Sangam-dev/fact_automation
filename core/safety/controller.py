@@ -6,6 +6,8 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import Enum
 from typing import Callable
 
@@ -135,6 +137,31 @@ class SafetyController:
         self._watchdog.beat()
         self._set_state(SafetyState.RUNNING)
         logger.info("safety controller resumed")
+
+    @contextmanager
+    def allow_dialog_input(self, handle: int) -> Iterator[None]:
+        """Temporarily allow ordinary input only to one modal dialog."""
+        if self._state is not SafetyState.RUNNING:
+            raise SafetyError("dialog input can only be enabled during a running job")
+        allow_window = getattr(self._lock, "allow_window", None)
+        if not callable(allow_window):
+            raise SafetyError("the input lock cannot safely allow dialog-only input")
+        try:
+            allow_window(handle)
+        except InputLockError as exc:
+            raise SafetyError(f"dialog input could not be enabled safely: {exc}") from exc
+
+        try:
+            self._overlay.update("prompt")
+            yield
+        finally:
+            allow_window(None)
+            if self._state is SafetyState.RUNNING:
+                self._overlay.update("running")
+            elif self._state is SafetyState.PAUSED:
+                self._overlay.update("paused", "paused")
+            else:
+                self._overlay.update("stopped", self._reason)
 
     def stop(self, reason: str = "stop") -> None:
         """Release input permanently and enter the stopped state."""

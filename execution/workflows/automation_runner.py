@@ -7,12 +7,14 @@ both call. It owns the order that makes a resume safe, and nothing else:
    does not define (before any click);
 2. settle any *unfinished Save* first - a previous run that died between the
    click and the confirmation is a question for a person, not a retry;
-3. ask the recogniser what the app is showing now, and let
+3. on a fresh start only, verify the exact known FACT 10-minute logout notice;
+   if progress exists, ask before clearing it and restarting from login;
+4. ask the recogniser what the app is showing now, and let
    :func:`core.automation.resume.plan_resume` choose the first step that is both
    safe from here and belongs here;
-4. execute from that step, checking each step's screen before it runs and
+5. execute from that step, checking each step's screen before it runs and
    writing progress as soon as an action has been sent;
-5. for legacy plans, write a Save marker before the runner-owned Save; for
+6. for legacy plans, write a Save marker before the runner-owned Save; for
    step-driven plans, finish after the explicit workflow steps without another
    Save or a post-save check.
 
@@ -183,6 +185,158 @@ def _wait_for_state(
     return match
 
 
+_IDLE_TIMEOUT_STATE = "cannot_save"
+_IDLE_TIMEOUT_TITLE = "Message Box"
+_IDLE_TIMEOUT_WINDOW_ID = "frmMessageBox"
+_IDLE_TIMEOUT_BODY_ID = "lblDetail"
+_IDLE_TIMEOUT_OK_ID = "btnOk"
+_IDLE_TIMEOUT_LOGIN_STATE = "01_login"
+_IDLE_TIMEOUT_TEXT = (
+    "you have been logged out automatically as a security precaution",
+    "no activity was detected from your user name for 10 minutes",
+    "click ok and log into fact erp.ng again",
+)
+
+
+class _IdleTimeoutRecoveryError(RuntimeError):
+    """The timeout dialog could not be proven or safely dismissed."""
+
+
+class _IdleTimeoutRestartDeclined(RuntimeError):
+    """The user chose not to restart after FACT timed out."""
+
+
+def _is_idle_timeout_dialog(screen: StateMatch) -> bool:
+    window = screen.window
+    return bool(
+        screen.state_id == _IDLE_TIMEOUT_STATE
+        and window is not None
+        and bool(window.handle)
+        and window.title.strip().casefold() == _IDLE_TIMEOUT_TITLE.casefold()
+        and window.auto_id.strip().casefold() == _IDLE_TIMEOUT_WINDOW_ID.casefold()
+    )
+
+
+def _dismiss_idle_timeout_dialog(
+    screen: StateMatch,
+    *,
+    config: AgentConfig,
+    table: StateTable,
+    wait_seconds: float,
+    interval: float,
+    detect_now: Callable[[], StateMatch],
+    attach: Callable[..., WindowInfo],
+    inspect: Callable[[WindowInfo], UIAInspection],
+    sleep: Callable[[float], None],
+    output: Callable[[str], None],
+    controller: SafetyController | None,
+    confirm_restart: Callable[[], bool] | None = None,
+) -> StateMatch:
+    """Acknowledge only the captured idle-timeout dialog and require Login after."""
+    if not _is_idle_timeout_dialog(screen) or screen.window is None:
+        raise _IdleTimeoutRecoveryError("the window is not the known FACT timeout dialog")
+    if _IDLE_TIMEOUT_LOGIN_STATE not in table.ids():
+        raise _IdleTimeoutRecoveryError(
+            f"the state table has no {_IDLE_TIMEOUT_LOGIN_STATE!r} login state"
+        )
+
+    try:
+        window = attach(
+            config.app,
+            seconds=wait_seconds,
+            expected_state=screen.state_id,
+            expected_handle=int(screen.window.handle),
+        )
+        if (
+            window.process_name.casefold() != "facterpng.exe"
+            or window.title.strip().casefold() != _IDLE_TIMEOUT_TITLE.casefold()
+        ):
+            raise _IdleTimeoutRecoveryError(
+                "the attached window no longer matches the FACT Message Box"
+            )
+        inspection = inspect(window)
+    except _IdleTimeoutRecoveryError:
+        raise
+    except (FactError, WindowError, UIAError) as exc:
+        raise _IdleTimeoutRecoveryError(
+            f"the timeout dialog could not be safely inspected: {exc}"
+        ) from exc
+
+    details = [
+        candidate
+        for candidate in inspection.candidates
+        if candidate.automation_id.strip().casefold() == _IDLE_TIMEOUT_BODY_ID.casefold()
+        and candidate.control_type == "Text"
+    ]
+    if len(details) != 1:
+        raise _IdleTimeoutRecoveryError(
+            "the Message Box did not expose one unique idle-timeout message"
+        )
+    body = " ".join(f"{details[0].name} {details[0].value}".casefold().split())
+    if not all(phrase in body for phrase in _IDLE_TIMEOUT_TEXT):
+        raise _IdleTimeoutRecoveryError(
+            "the Message Box text is not the known 10-minute logout notice"
+        )
+
+    buttons = [
+        candidate
+        for candidate in inspection.candidates
+        if candidate.automation_id.strip().casefold() == _IDLE_TIMEOUT_OK_ID.casefold()
+        and candidate.control_type in BUTTON_CONTROL_TYPES
+        and candidate.enabled
+    ]
+    if len(buttons) != 1:
+        raise _IdleTimeoutRecoveryError(
+            "the timeout notice did not expose one enabled btnOk control"
+        )
+    if confirm_restart is not None:
+        try:
+            accepted = confirm_restart()
+        except Exception as exc:
+            raise _IdleTimeoutRecoveryError(
+                f"the restart confirmation could not be shown: {exc}"
+            ) from exc
+        if not accepted:
+            raise _IdleTimeoutRestartDeclined
+
+    x, y = buttons[0].rect.center
+    if controller is not None and not controller.check():
+        raise RunnerAborted("stopped before acknowledging the FACT timeout dialog")
+    try:
+        click_checked(x, y, window, require_foreground=True)
+    except (InputError, WindowError) as exc:
+        raise _IdleTimeoutRecoveryError(
+            f"the verified timeout OK button was not clicked: {exc}"
+        ) from exc
+
+    output("  FACT 10-minute timeout confirmed; clicked its OK button once")
+    try:
+        recovered = _wait_for_state(
+            detect_now,
+            _IDLE_TIMEOUT_LOGIN_STATE,
+            seconds=wait_seconds,
+            interval=interval,
+            sleep=sleep,
+        )
+    except (FactError, WindowError, UIAError) as exc:
+        raise _IdleTimeoutRecoveryError(
+            f"the timeout was acknowledged, but the login screen could not be "
+            f"confirmed: {exc}"
+        ) from exc
+    if recovered.state_id != _IDLE_TIMEOUT_LOGIN_STATE:
+        raise _IdleTimeoutRecoveryError(
+            "the timeout was acknowledged, but FACT did not return to the "
+            f"known login screen ({recovered.message()})"
+        )
+    if _IDLE_TIMEOUT_STATE in recovered.stack:
+        raise _IdleTimeoutRecoveryError(
+            "the login screen appeared, but the timeout Message Box is still "
+            "open behind it"
+        )
+    output(f"  timeout recovery confirmed: {recovered.message()}")
+    return recovered
+
+
 def _save_step_id(plan: Automation, config: AgentConfig) -> str:
     """The id of the step that clicks Save, if the plan contains one."""
     for step in reversed(plan.steps):
@@ -211,6 +365,7 @@ def run_automation(
     record_label: str = "record",
     checkpoint_seconds: float | None = None,
     checkpoint_interval: float = 0.3,
+    confirm_timeout_restart: Callable[[], bool] | None = None,
     output: Callable[[str], None] = print,
     sleep: Callable[[float], None] = time.sleep,
     attach: Callable[..., WindowInfo] = attach_fact,
@@ -350,6 +505,82 @@ def run_automation(
         item = new_progress(name, values, rows=rows, when=_now())
 
     screen = detect_now()
+    if _is_idle_timeout_dialog(screen):
+        has_recorded_progress = item.cursor > 0 or bool(item.completed)
+        if not plan.steps or plan.steps[0].checkpoint.state != _IDLE_TIMEOUT_LOGIN_STATE:
+            return _blocked(
+                name,
+                "FACT's 10-minute timeout returns to login, but this automation "
+                "does not start from the registered login state; nothing was clicked.",
+                progress=item,
+            )
+        if has_recorded_progress and confirm_timeout_restart is None:
+            return _blocked(
+                name,
+                "FACT timed out with recorded progress, but no restart confirmation "
+                "dialog is available. The dialog and progress were left untouched.",
+                progress=item,
+            )
+        if controller is not None and not controller.check():
+            return AutomationRun(
+                status=STOPPED,
+                automation=name,
+                message="stopped before acknowledging the FACT timeout dialog",
+                progress=item,
+            )
+        try:
+            screen = _dismiss_idle_timeout_dialog(
+                screen,
+                config=config,
+                table=table,
+                wait_seconds=wait_seconds,
+                interval=checkpoint_interval,
+                detect_now=detect_now,
+                attach=attach,
+                inspect=inspect,
+                sleep=sleep,
+                output=output,
+                controller=controller,
+                confirm_restart=(
+                    confirm_timeout_restart if has_recorded_progress else None
+                ),
+            )
+        except _IdleTimeoutRestartDeclined:
+            return _blocked(
+                name,
+                "FACT timed out; restart was declined. The dialog and saved "
+                "progress were left untouched, and no automation steps ran.",
+                progress=item,
+            )
+        except RunnerAborted as exc:
+            return AutomationRun(
+                status=STOPPED,
+                automation=name,
+                message=str(exc),
+                progress=item,
+            )
+        except _IdleTimeoutRecoveryError as exc:
+            return _blocked(
+                name,
+                f"FACT's timeout dialog was not safely recovered: {exc}",
+                progress=item,
+            )
+        if has_recorded_progress:
+            try:
+                clear_progress(name, progress_root)
+            except ProgressError as exc:
+                return _blocked(
+                    name,
+                    "FACT returned to login, but the old local progress could not "
+                    f"be cleared: {exc}",
+                    progress=item,
+                )
+            item = new_progress(name, values, rows=rows, when=_now())
+            output(
+                "  confirmed restart: cleared this automation's local progress "
+                "and will begin again from login"
+            )
+
     if not screen.known:
         return _blocked(
             name,

@@ -571,6 +571,7 @@ def run_automation_command(
     from core.safety.controller import SafetyController
     from core.safety.hotkeys import HotkeyError, hotkeys_from_config
     from core.safety.overlay import NullOverlay, StatusOverlay
+    from core.safety.prompts import confirm_timeout_restart_dialog
     from desktop.screenshots.capture import CaptureError
     from desktop.uia.uia import UIAError
     from desktop.windows.window import WindowError, release_pinned_windows
@@ -660,6 +661,9 @@ def run_automation_command(
             from_screen=from_screen,
             confirmation=confirmation,
             controller=controller,
+            confirm_timeout_restart=lambda: confirm_timeout_restart_dialog(
+                name, controller=controller
+            ),
             output=say,
         )
         say()

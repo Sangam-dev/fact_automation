@@ -2,7 +2,7 @@
 
 Windows desktop automation for **FACT ERP.NG**. The repository contains reusable
 GUI automation, planning, safety, and state infrastructure, plus a registered
-sales-order automation and an authenticated local API/queue that dispatches it
+sales-order automation and a local API/queue that dispatches it
 through a worker in the logged-in Windows session. It does not read or write
 Excel workbooks.
 
