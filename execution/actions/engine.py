@@ -347,6 +347,7 @@ def execute_form_steps(
         inspection = inspect_window(window)
         return inspection
 
+
     def screen_when_drawn(seconds: float) -> UIAInspection:
         """Re-read the screen, waiting while the window it lands on is opening.
 
@@ -603,11 +604,9 @@ def execute_form_steps(
             problems.append(message)
             break
 
-        # The caller is told which screen the step starts on *after* the target
+        # The caller is told which screen the step starts on after the target
         # was found, because finding it can mean waiting for the form the
-        # previous step opened: told any earlier, it would record the screen the
-        # step has already left. Nothing has been clicked or typed yet either
-        # way, so this is still a precondition.
+        # previous step opened. Nothing has been clicked or typed yet.
         if before_step is not None:
             before_step(index, step)
 

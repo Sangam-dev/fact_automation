@@ -24,14 +24,17 @@ def _checkpoint(state: str = "04_view", resume: str = "replay") -> dict:
     return {"state": state, "resume": resume}
 
 
-def _automation(steps: list[dict]) -> Automation:
+def _automation(steps: list[dict], *, save_mode: str | None = None) -> Automation:
+    save = {"button": "Save & New", "verifier": "none"}
+    if save_mode is not None:
+        save["mode"] = save_mode
     return Automation.model_validate(
         {
             "name": "fact_automation",
             "app": {"process_name": "FACTERPNG.exe"},
             "fields": [{"name": "customer", "field": "Customer"}],
             "steps": steps,
-            "save": {"button": "Save & New", "verifier": "none"},
+            "save": save,
         }
     )
 
@@ -125,7 +128,8 @@ def test_a_second_click_on_save_is_still_refused_as_a_double_click() -> None:
             [
                 {"id": "1", "action": "double_click", "button": "Save & New",
                  "checkpoint": _checkpoint()},
-            ]
+            ],
+            save_mode="after_steps",
         )
 
 
@@ -227,6 +231,7 @@ def test_a_key_step_goes_straight_to_the_keyboard(monkeypatch) -> None:
     assert sent == ["Enter"]
     assert result.ok
     assert result.steps_run == 1
+
 
 
 def test_a_double_click_step_clicks_the_named_control_twice(monkeypatch) -> None:

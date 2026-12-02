@@ -45,7 +45,11 @@ def workflow(**overrides: Any) -> dict:
     data = {
         "app": {"title_contains": "FACT ERP.NG", "process_name": "FACTERPNG.exe"},
         "fields": [{"name": "customer", "field": "Customer Name"}],
-        "actions": {"save_button": "Save", "wait_after_save_seconds": 0},
+        "actions": {
+            "save_button": "Save",
+            "wait_after_save_seconds": 0,
+            "save_after_steps": True,
+        },
         "workflow": {
             "steps": [
                 {"action": "click", "button": "&Add"},
@@ -359,7 +363,7 @@ def test_explicit_save_and_dialog_steps_are_registered_without_a_second_save(
     tmp_path: Path,
 ) -> None:
     data = workflow()
-    data["actions"]["save_after_steps"] = False
+    data["actions"].pop("save_after_steps")
     data["workflow"]["steps"] = [
         {"action": "click", "button": "&Add"},
         {"action": "fill", "key": "customer"},

@@ -233,7 +233,12 @@ def _runner_plan():
                     "checkpoint": {"state": "05_add", "resume": "restart"},
                 },
             ],
-            "save": {"button": "Save & New", "verifier": "row", "footprint": ["customer"]},
+            "save": {
+                "mode": "after_steps",
+                "button": "Save & New",
+                "verifier": "row",
+                "footprint": ["customer"],
+            },
         }
     )
 

@@ -66,7 +66,19 @@
       },
       {
         "action": "click",
+        "button": "OK"
+      },
+      {
+        "action": "click",
+        "button": "Yes"
+      },
+      {
+        "action": "click",
         "button": "btnOk"
+      },
+      {
+        "action": "click",
+        "button": "Cancel"
       }
     ],
     "pause_after_click_seconds": 0.5

@@ -91,9 +91,9 @@ class ActionsConfig(BaseModel):
     save_button: str
     new_record_button: str | None = None
     wait_after_save_seconds: float = Field(default=1.5, ge=0)
-    #: Legacy workflows save after their steps; the wizard can instead teach
-    #: Save and any follow-up dialogs as ordinary ordered steps.
-    save_after_steps: bool = True
+    #: New workflows treat Save and follow-up dialogs as ordinary ordered steps.
+    #: Set true only for the legacy runner-owned Save behavior.
+    save_after_steps: bool = False
 
 
 class WorkflowConfig(BaseModel):

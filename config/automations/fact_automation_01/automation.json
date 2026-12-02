@@ -119,12 +119,5 @@
         "note": "Fill and confirm the Global UDF and SMS entry"
       }
     }
-  ],
-  "save": {
-    "button": "Save && &Close",
-    "check": false,
-    "verifier": "none",
-    "footprint": [],
-    "success_pattern": ""
-  }
+  ]
 }

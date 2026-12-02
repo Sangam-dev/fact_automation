@@ -69,7 +69,12 @@ def payload(**overrides: Any) -> dict:
         "app": {"title_contains": "FACT ERP.NG", "process_name": "FACTERPNG.exe"},
         "fields": [{"name": "customer", "field": "Customer Name"}],
         "steps": [dict(step) for step in STEPS],
-        "save": {"button": "Save", "verifier": "row", "footprint": ["customer"]},
+        "save": {
+            "mode": "after_steps",
+            "button": "Save",
+            "verifier": "row",
+            "footprint": ["customer"],
+        },
     }
     data.update(overrides)
     return data
@@ -352,7 +357,7 @@ def test_idle_timeout_recovery_requires_exact_notice_and_login(
             self.calls += 1
             if not self.dismissed:
                 return StateMatch(
-                    state_id="cannot_save",
+                    state_id="saved_message",
                     window=WindowView(
                         title="Message Box", auto_id="frmMessageBox", handle=42
                     ),
@@ -362,7 +367,7 @@ def test_idle_timeout_recovery_requires_exact_notice_and_login(
                 window=WindowView(title="Welcome to FACT ERP.NG", handle=43),
             )
 
-    screen = TimeoutScreen("cannot_save")
+    screen = TimeoutScreen("saved_message")
     clicked = []
 
     def click(x, y, owner, **kwargs):
@@ -375,7 +380,7 @@ def test_idle_timeout_recovery_requires_exact_notice_and_login(
         roots,
         screen=screen,
         executor=executor,
-        states=("01_login", "cannot_save"),
+        states=("01_login", "saved_message"),
         attach_fn=lambda _config, **_kwargs: dialog,
         inspect_fn=lambda _window: inspection,
     )
@@ -462,13 +467,13 @@ def test_idle_timeout_with_progress_requires_explicit_restart_choice(
                     window=WindowView(title="Welcome to FACT ERP.NG", handle=43),
                 )
             return StateMatch(
-                state_id="cannot_save",
+                state_id="saved_message",
                 window=WindowView(
                     title="Message Box", auto_id="frmMessageBox", handle=42
                 ),
             )
 
-    screen = TimeoutScreen("cannot_save")
+    screen = TimeoutScreen("saved_message")
     clicked = []
 
     def click(*args, **kwargs):
@@ -482,7 +487,7 @@ def test_idle_timeout_with_progress_requires_explicit_restart_choice(
         (automations, progress_root),
         screen=screen,
         executor=executor,
-        states=("01_login", "cannot_save"),
+        states=("01_login", "saved_message"),
         attach_fn=lambda _config, **_kwargs: dialog,
         inspect_fn=lambda _window: inspection,
         confirm_timeout_restart=callback,
@@ -506,6 +511,110 @@ def test_idle_timeout_with_progress_requires_explicit_restart_choice(
             if choice is None
             else "restart was declined" in run.message
         )
+
+
+@pytest.mark.parametrize(
+    ("state_id", "button_name", "button_auto_id"),
+    [("user_action", "Yes", ""), ("saved_message", "OK", "btnOk")],
+)
+def test_non_timeout_message_boxes_run_as_registered_workflow_steps(
+    roots, state_id: str, button_name: str, button_auto_id: str
+) -> None:
+    automations, _progress = roots
+    step = {
+        "id": "01-dismiss-message",
+        "action": "click",
+        "button": button_auto_id or button_name,
+        "checkpoint": {"state": state_id, "resume": "replay"},
+    }
+    registry.save(
+        Automation.model_validate(
+            payload(
+                steps=[step],
+                save={
+                    "mode": "steps",
+                    "button": "Save",
+                    "check": False,
+                    "verifier": "none",
+                },
+            )
+        ),
+        automations,
+    )
+
+    dialog = WindowInfo(
+        handle=42,
+        title="Message Box",
+        process_name="FACTERPNG.exe",
+        class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+        rect=Rect(0, 0, 1000, 800),
+        client_rect=Rect(0, 0, 1000, 800),
+        dpi=96,
+    )
+
+    class WorkflowMessageScreen(Screen):
+        def __call__(self) -> StateMatch:
+            self.calls += 1
+            return StateMatch(
+                state_id=self.state,
+                window=WindowView(
+                    title="Message Box",
+                    auto_id="frmMessageBox",
+                    handle=42,
+                ),
+            )
+
+    screen = WorkflowMessageScreen(state_id)
+    executor = Executor(screen, states=[state_id])
+    inspection = UIAInspection(
+        window=dialog,
+        candidates=(
+            UIACandidate(
+                candidate_id="body",
+                name="Confirm this save operation?",
+                control_type="Text",
+                automation_id="lblDetail",
+                class_name="",
+                rect=Rect(100, 100, 900, 600),
+                value="",
+                enabled=True,
+            ),
+            UIACandidate(
+                candidate_id="button",
+                name=button_name,
+                control_type="Button",
+                automation_id=button_auto_id,
+                class_name="",
+                rect=Rect(400, 700, 600, 750),
+                value="",
+                enabled=True,
+            ),
+        ),
+        _controls={},
+    )
+    timeout_clicks = []
+
+    def timeout_click(*args, **kwargs):
+        timeout_clicks.append((args, kwargs))
+
+    original_click = automation_runner.click_checked
+    automation_runner.click_checked = timeout_click
+    try:
+        run, _executor, _saver, _clear = go(
+            roots,
+            screen=screen,
+            executor=executor,
+            states=(state_id, "01_login"),
+            attach_fn=lambda _config, **_kwargs: dialog,
+            inspect_fn=lambda _window: inspection,
+            from_screen=True,
+        )
+    finally:
+        automation_runner.click_checked = original_click
+
+    assert run.status == COMPLETED, run.message
+    assert executor.called
+    assert timeout_clicks == []
 
 
 def test_step_driven_save_clicks_finish_without_runner_save(roots) -> None:
@@ -669,6 +778,7 @@ def test_a_plan_without_a_save_check_finishes_when_it_clicks(roots) -> None:
     automations, progress_root = roots
     data = payload()
     data["save"] = {
+        "mode": "after_steps",
         "button": "Save",
         "verifier": "none",
         "footprint": [],

@@ -46,6 +46,13 @@ LOADING = "LOADING"
 
 GENERIC_STATES = frozenset({CLOSED, STARTING, POPUP, UNKNOWN, LOADING})
 
+# FACT sometimes leaves its owner form as the foreground HWND while a modal
+# dialog is visibly above it. These states must be resolved from the visible
+# window stack rather than masked by the owner's foreground status.
+MODAL_STATE_IDS = frozenset(
+    {"confirm_save", "user_action", "saved_message", "message_box", "print_window"}
+)
+
 
 class AppState:
     """The non-learned answers, as constants with one place to read them."""
@@ -493,12 +500,64 @@ def detect(
     if not observation.windows:
         return StateMatch(state_id=CLOSED, detail=f"{process} is not running")
 
+
     result = match(observation, table)
-    if result.pending is not None and result.window is not None and result.window.handle:
+    if (
+        (result.pending is not None or result.state_id == "message_box")
+        and result.window is not None
+        and result.window.handle
+    ):
         if output is not None:
             output(f"  reading controls of {result.window.title!r}")
         observation = observe(process, scan_handles=[result.window.handle])
         result = match(observation, table)
+
+    # A modal FACT dialog can be visible above its owner while Windows still
+    # reports the owner form as foreground. Check only known modal identities
+    # that are higher in z-order than the foreground window; this preserves the
+    # foreground-first rule for pinned sibling forms while allowing dialogs such
+    # as the post-save Yes prompt to become the detected screen.
+    if result.state_id not in MODAL_STATE_IDS:
+        foreground = next(
+            (window for window in observation.windows if window.is_foreground),
+            None,
+        )
+        reference = foreground or min(
+            observation.windows, key=lambda window: window.z_order
+        )
+        modal_specs = [
+            spec
+            for spec in table.states
+            if spec.id in MODAL_STATE_IDS
+        ]
+        candidates = sorted(
+            (
+                window
+                for window in observation.windows
+                if window.handle != reference.handle
+                and window.z_order < reference.z_order
+                and any(_identity_matches(spec, window) for spec in modal_specs)
+            ),
+            key=lambda window: window.z_order,
+        )
+        for candidate in candidates:
+            scanned = observe(process, scan_handles=[candidate.handle])
+            live_candidate = next(
+                (
+                    window
+                    for window in scanned.windows
+                    if window.handle == candidate.handle
+                ),
+                None,
+            )
+            if live_candidate is None:
+                continue
+            candidate_result = match(
+                Observation(process=process, windows=(live_candidate,)), table
+            )
+            if candidate_result.state_id in MODAL_STATE_IDS:
+                return candidate_result
+
     return result
 
 

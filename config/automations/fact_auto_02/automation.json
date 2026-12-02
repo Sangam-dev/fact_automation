@@ -121,6 +121,7 @@
     }
   ],
   "save": {
+    "mode": "steps",
     "button": "Save && &Close",
     "check": false,
     "verifier": "none",

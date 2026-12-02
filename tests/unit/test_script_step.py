@@ -403,8 +403,10 @@ def test_the_draft_keeps_the_script_as_a_run_step_on_the_screen_it_opens() -> No
 
     draft = draft_automation(config, name="sale_order", entry_state="04_view")
 
-    assert [step.action for step in draft.steps] == ["click", "run"]
+    assert [step.action for step in draft.steps] == ["click", "run", "click"]
     assert draft.steps[1].script == SCRIPT
+    assert draft.steps[2].button == "Save"
+    assert draft.save.mode == "steps"
     assert draft.steps[1].checkpoint.resume == "restart"
     payload = _step_payload(
         ScriptStep(action="run", script=SCRIPT, args=["{values_file}"]),
@@ -452,7 +454,7 @@ def test_registering_proves_the_script_from_a_clean_form(
     tmp_path: Path,
 ) -> None:
     screen = _Screen()
-    executor = _Executor(screen, ["04_view", "05_add"])
+    executor = _Executor(screen, ["04_view", "05_add", "05_add"])
     closed: list[str] = []
     config_path = tmp_path / "workflow.json"
     config_path.write_text(
@@ -519,7 +521,7 @@ def test_a_plan_without_a_script_is_proved_without_closing_anything(
     tmp_path: Path,
 ) -> None:
     screen = _Screen()
-    executor = _Executor(screen, ["04_view", "05_add"])
+    executor = _Executor(screen, ["04_view", "05_add", "05_add"])
     closed: list[str] = []
     config_path = tmp_path / "workflow.json"
     config_path.write_text(

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from desktop.state import recognizer
 from desktop.state.learner import SnapshotSample, learn, load_snapshots, verify
 from desktop.state.recognizer import (
     POPUP,
@@ -206,6 +207,114 @@ def test_an_unfamiliar_window_on_top_is_a_popup() -> None:
     )
     assert result.state_id == POPUP
     assert "FACT ERP.NG" in result.message()
+
+
+def _modal_detection_table() -> StateTable:
+    return StateTable(
+        process="FACTERPNG.exe",
+        states=[
+            StateSpec(
+                id="05_add",
+                match=MatchSpec(auto_id="40200", title_ends_with="Add"),
+            ),
+            StateSpec(
+                id="user_action",
+                match=MatchSpec(
+                    auto_id="frmMessageBox",
+                    require=[ControlNeed(auto_id="btnYes2")],
+                ),
+            ),
+            StateSpec(
+                id="message_box",
+                match=MatchSpec(auto_id="frmMessageBox"),
+            ),
+        ],
+    )
+
+
+def test_visible_modal_above_foreground_form_decides_the_state(monkeypatch) -> None:
+    form = replace(
+        window("Sale Order Add", "40200", z_order=1),
+        is_foreground=True,
+        handle=101,
+    )
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+    dialog_with_controls = replace(
+        dialog,
+        controls=(control(auto_id="btnYes2", control_type="Pane"),),
+    )
+    base = observation(dialog, form)
+
+    def fake_observe(process, *, scan_handles=()):
+        if 202 in scan_handles:
+            return Observation(process=process, windows=(dialog_with_controls, form))
+        return base
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(_modal_detection_table())
+
+    assert result.state_id == "user_action"
+    assert result.window is not None and result.window.handle == 202
+    assert "id='btnYes2'" in result.message()
+
+
+def test_generic_message_box_is_scanned_for_its_specific_state(monkeypatch) -> None:
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+    dialog_with_controls = replace(
+        dialog,
+        controls=(control(auto_id="btnYes2", control_type="Pane"),),
+    )
+    reads = {"controls": 0}
+
+    def fake_observe(process, *, scan_handles=()):
+        if 202 in scan_handles:
+            reads["controls"] += 1
+            return Observation(process=process, windows=(dialog_with_controls,))
+        return Observation(process=process, windows=(dialog,))
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(_modal_detection_table())
+
+    assert result.state_id == "user_action"
+    assert reads["controls"] == 1
+
+
+
+def test_modal_behind_foreground_form_does_not_override_it(monkeypatch) -> None:
+    form = replace(
+        window("Sale Order Add", "40200", z_order=1),
+        is_foreground=True,
+        handle=101,
+    )
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=2),
+        handle=202,
+    )
+    dialog_with_controls = replace(
+        dialog,
+        controls=(control(auto_id="btnYes2", control_type="Pane"),),
+    )
+    base = observation(form, dialog)
+
+    def fake_observe(process, *, scan_handles=()):
+        if 202 in scan_handles:
+            return Observation(process=process, windows=(form, dialog_with_controls))
+        return base
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(_modal_detection_table())
+
+    assert result.state_id == "05_add"
+    assert result.window is not None and result.window.handle == 101
 
 
 def test_main_menu_title_must_be_exact() -> None:

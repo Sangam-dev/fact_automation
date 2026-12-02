@@ -89,6 +89,7 @@ def test_wait_for_screen_refocuses_the_window_that_matched_the_start_screen(
     assert focused == [8]
 
 
+
 def test_wait_for_screen_rejects_a_different_screen_after_focus(monkeypatch) -> None:
     answers = iter([_known("03_entry", 7), _known("03_entry", 7)])
     monkeypatch.setattr(fact, "detect", lambda table, process: next(answers))
