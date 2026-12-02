@@ -298,7 +298,7 @@ def execute_form_steps(
     values_file: str | Path | None = None,
     job_id: str = "",
     script_cwd: str | Path | None = None,
-    before_step: Callable[[int, FormStep], None] | None = None,
+    before_step: Callable[[int, FormStep], bool] | None = None,
     on_step: Callable[[int, FormStep], None] | None = None,
     reacquire: Callable[[], tuple[WindowInfo, UIAInspection]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -585,6 +585,25 @@ def execute_form_steps(
             )
             break
 
+        is_click = action in ("click", "double_click")
+        checkpoint_ran = False
+        if is_click and before_step is not None:
+            # Check the screen before aiming. A checkpoint may have to wait for
+            # the dialog or form the previous step opened, and the window the
+            # executor still holds can be the one behind it. Waiting first also
+            # means a missing control is reported as "the screen is not the
+            # expected one" instead of a misleading "no match".
+            checkpoint_ran = True
+            if before_step(index, step):
+                try:
+                    inspection = screen_when_drawn(settle_seconds)
+                except UIAError as exc:
+                    problems.append(
+                        f"step {index}: could not re-read the window after the "
+                        f"checkpoint: {exc}"
+                    )
+                    break
+
         target, warning = target_when_drawn(
             label, control_types, settle_seconds
         )
@@ -596,7 +615,7 @@ def execute_form_steps(
                 "window"
             )
             if step.optional:
-                if before_step is not None:
+                if not checkpoint_ran and before_step is not None:
                     before_step(index, step)
                 warnings.append(f"{message}; skipped")
                 output(f"  {message}; skipped")
@@ -604,10 +623,9 @@ def execute_form_steps(
             problems.append(message)
             break
 
-        # The caller is told which screen the step starts on after the target
-        # was found, because finding it can mean waiting for the form the
-        # previous step opened. Nothing has been clicked or typed yet.
-        if before_step is not None:
+        # Fills read back through the inspection that resolved their target, so
+        # they keep the original order: find the field, then confirm the screen.
+        if not is_click and before_step is not None:
             before_step(index, step)
 
         if isinstance(step, ClickStep) and step.wait_for_progress is not None:

@@ -1015,6 +1015,59 @@ def test_a_navigation_click_is_not_judged_by_the_screen_it_leaves_behind(
     assert executor.positions == [1, 2, 3]
 
 
+def test_a_checkpoint_on_a_new_window_tells_the_executor_to_re_read(
+    registered,
+) -> None:
+    """After a modal transition the executor's window is stale.
+
+    The checkpoint confirms the dialog, but the executor still holds the form
+    behind it. Its "yes, re-read" answer is what stops the next click from
+    aiming with the old window's coordinates (or failing as "no match").
+    """
+    handles = {"04_view": 11, "05_add": 22}
+
+    class WindowScreen(Screen):
+        def __call__(self) -> StateMatch:
+            self.calls += 1
+            return StateMatch(
+                state_id=self.state,
+                window=WindowView(title=self.state, handle=handles[self.state]),
+            )
+
+    screen = WindowScreen("04_view")
+
+    class RecordingExecutor:
+        def __init__(self) -> None:
+            self.screen = None
+            self.answers: list[bool] = []
+
+        def __call__(self, steps: list, values: dict, **options: Any) -> PlanResult:
+            before_step = options["before_step"]
+            self.answers.append(before_step(1, steps[0]))
+            screen.set("05_add")
+            self.answers.append(before_step(2, steps[1]))
+            return PlanResult(inspection=object(), fields={}, steps_run=2)
+
+    def attach(_config, **kwargs):
+        return WindowInfo(
+            handle=11,
+            title="Sale Order - View",
+            process_name="FACTERPNG.exe",
+            class_name="",
+            rect=Rect(0, 0, 10, 10),
+            client_rect=Rect(0, 0, 10, 10),
+            dpi=96,
+        )
+
+    run, executor, _saver, _clear = go(
+        registered, screen=screen, executor=RecordingExecutor(), attach_fn=attach
+    )
+
+    assert run.status == SAVED
+    # Step 1 is on the window the executor holds; step 2 moved to a dialog.
+    assert executor.answers == [False, True]
+
+
 # -------------------------------------------------------------------- the wait --
 class SlowScreen(Screen):
     """Answers the old screen for a while, then the new one: a slow login."""

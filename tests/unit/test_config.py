@@ -105,7 +105,9 @@ def test_the_example_config_is_valid() -> None:
     assert config.workflow is not None
     assert config.workflow.steps, "the example must still show a step plan"
     assert config.actions.save_button
-    assert config.confirmation.verifier in {"row", "text"}
+    # ``none`` is the documented "just fill and save it" verifier, so the
+    # example may use any of the three modes the config accepts.
+    assert config.confirmation.verifier in {"row", "text", "none"}
 
 
 def test_missing_config_file_raises(tmp_path: Path) -> None:

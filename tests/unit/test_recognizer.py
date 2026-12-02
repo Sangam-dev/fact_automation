@@ -287,6 +287,101 @@ def test_generic_message_box_is_scanned_for_its_specific_state(monkeypatch) -> N
     assert reads["controls"] == 1
 
 
+def test_an_unread_message_box_waits_for_its_specific_state() -> None:
+    """The generic fallback must not hide a specific state whose controls are
+    still unread: that is what made a visible Yes prompt look like a generic
+    ``message_box`` and fail a ``user_action`` checkpoint."""
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+
+    result = match(observation(dialog), _modal_detection_table())
+
+    assert result.state_id == UNKNOWN
+    assert result.pending is not None and result.pending.id == "user_action"
+
+
+def test_an_unreadable_message_box_still_reports_the_generic_state(
+    monkeypatch,
+) -> None:
+    """Timeout recovery needs a name even when UIA will not expose the buttons."""
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+
+    def fake_observe(process, *, scan_handles=()):
+        # The read never exposes controls, however many times it is tried.
+        return Observation(process=process, windows=(dialog,))
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(_modal_detection_table())
+
+    assert result.state_id == "message_box"
+    assert result.window is not None and result.window.handle == 202
+
+
+def test_a_visible_modal_is_read_before_the_form_behind_it(monkeypatch) -> None:
+    """The owner form is never scanned while a known modal is above it.
+
+    FACT keeps the Add form as the foreground HWND during a post-save dialog.
+    Reading that disabled 266-control form first is what made each post-save
+    checkpoint take ten seconds instead of a fraction of one.
+    """
+    table = StateTable(
+        process="FACTERPNG.exe",
+        states=[
+            StateSpec(
+                id="05_add",
+                match=MatchSpec(
+                    auto_id="40200",
+                    title_ends_with="Add",
+                    require=[ControlNeed(auto_id="cboGST")],
+                ),
+            ),
+            StateSpec(
+                id="user_action",
+                match=MatchSpec(
+                    auto_id="frmMessageBox",
+                    require=[ControlNeed(auto_id="btnYes2")],
+                ),
+            ),
+            StateSpec(id="message_box", match=MatchSpec(auto_id="frmMessageBox")),
+        ],
+    )
+    form = replace(
+        window("Sale Order Add", "40200", controls=None, z_order=1),
+        is_foreground=True,
+        handle=101,
+    )
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+    dialog_with_controls = replace(
+        dialog,
+        controls=(control(auto_id="btnYes2", control_type="Pane"),),
+    )
+    scanned: list[int] = []
+
+    def fake_observe(process, *, scan_handles=()):
+        scanned.extend(scan_handles)
+        if 202 in scan_handles:
+            return Observation(
+                process=process, windows=(dialog_with_controls, form)
+            )
+        return observation(dialog, form)
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(table)
+
+    assert result.state_id == "user_action"
+    assert result.window is not None and result.window.handle == 202
+    assert scanned == [202], "the blocked owner form must not be scanned"
+
 
 def test_modal_behind_foreground_form_does_not_override_it(monkeypatch) -> None:
     form = replace(

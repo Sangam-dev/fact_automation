@@ -833,15 +833,20 @@ def run_automation(
     once_config = config_steps[: len(once_steps)]
     row_config = config_steps[len(once_steps) :]
 
-    def _checkpoint(offset: int, where: str = "") -> Callable[[int, FormStep], None]:
+    def _checkpoint(offset: int, where: str = "") -> Callable[[int, FormStep], bool]:
         """Hold a step until the screen it belongs on is actually showing.
 
         A checkpoint is a precondition, not a promise: clicking "Add" is
         *followed* by a different screen, so checking afterwards would fail
         every navigation step in the plan. Nothing has run when this raises.
+
+        Returns ``True`` when the confirmed screen is a different window from
+        the one the executor is holding; the executor then re-reads before it
+        aims, so a click after a modal transition cannot use the old window's
+        coordinates.
         """
 
-        def checkpoint_before(position: int, _step: FormStep) -> None:
+        def checkpoint_before(position: int, _step: FormStep) -> bool:
             record = steps[offset + position - 1]
             expected = record.checkpoint.state
             spot = f"{where}, step {position}" if where else f"step {offset + position}"
@@ -856,7 +861,10 @@ def run_automation(
             checkpoint_elapsed = time.monotonic() - checkpoint_started
             if match.state_id != expected:
                 if _apply_rule(spot, expected, match):
-                    return
+                    # The rule clicked and re-read the screen, so the executor's
+                    # inspection is stale even if the recovered handle is the
+                    # same. Ask it to re-read before it aims.
+                    return True
                 raise CheckpointError(
                     f"{spot} ({record.id}) belongs on {expected!r}, but the "
                     f"screen is {match.state_id}: {match.message()}. Nothing was "
@@ -868,6 +876,19 @@ def run_automation(
                 f"  checkpoint {expected}: ok ({spot}, "
                 f"{checkpoint_elapsed:.2f}s)"
             )
+            current = screen_state.get("window")
+            confirmed = (
+                int(match.window.handle or 0)
+                if match.window is not None
+                else 0
+            )
+            if (
+                current is not None
+                and confirmed
+                and int(getattr(current, "handle", 0)) != confirmed
+            ):
+                return True
+            return False
 
         return checkpoint_before
 
