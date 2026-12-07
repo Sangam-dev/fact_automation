@@ -20,8 +20,8 @@ PAYLOAD = json.loads(
 
 def make_client(tmp_path):
     store = JobStore(tmp_path / "runs.sqlite3")
-    app = create_app(job_store=store)
-    return TestClient(app), store
+    app = create_app(job_store=store, api_key="test-key")
+    return TestClient(app, headers={"X-API-Key": "test-key"}), store
 
 
 
@@ -34,9 +34,15 @@ def test_health_reports_worker_presence(tmp_path):
     assert response.json() == {
         "status": "ok",
         "desktop_worker_online": False,
+        "queue_paused": False,
+        "queue_pause_reason": None,
     }
     store.heartbeat("test-worker")
     assert client.get("/health").json()["desktop_worker_online"] is True
+    store.pause_queue("manual recovery")
+    health = client.get("/health").json()
+    assert health["queue_paused"] is True
+    assert health["queue_pause_reason"] == "manual recovery"
 
 
 def test_document_class_defaults_from_plant_when_omitted():
@@ -334,3 +340,33 @@ def test_interrupted_job_is_marked_for_review_not_requeued(tmp_path):
     assert recovered is not None
     assert recovered.status == "needs_review"
     assert store.claim_next() is None
+
+
+def test_option_3_requires_recovery_check_before_resuming(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "runs.sqlite3")
+    store.pause_queue("stopped run")
+    choices = iter(("3", ""))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(choices))
+    monkeypatch.setattr(
+        workers,
+        "check_live_recovery_state",
+        lambda: (True, "FACT is at a clean recovery screen."),
+    )
+
+    assert workers._wait_for_queue_resume(store)
+    assert store.queue_state() == (False, "")
+
+
+def test_failed_recovery_check_keeps_queue_paused(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "runs.sqlite3")
+    store.pause_queue("stopped run")
+    choices = iter(("3", "", "2"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(choices))
+    monkeypatch.setattr(
+        workers,
+        "check_live_recovery_state",
+        lambda: (False, "05_add is still open."),
+    )
+
+    assert not workers._wait_for_queue_resume(store)
+    assert store.queue_state() == (True, "stopped run")
