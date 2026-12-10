@@ -16,7 +16,7 @@ from ai.planners.step_planner import parse_step_plan
 from core.automation.model import Automation, AutomationStep
 from desktop.types import Rect
 from execution.actions import engine as form_steps
-from execution.actions.models import DoubleClickStep, KeyStep
+from execution.actions.models import ClickStep, DoubleClickStep, KeyStep
 from execution.actions.engine import execute_form_steps
 
 
@@ -24,14 +24,17 @@ def _checkpoint(state: str = "04_view", resume: str = "replay") -> dict:
     return {"state": state, "resume": resume}
 
 
-def _automation(steps: list[dict]) -> Automation:
+def _automation(steps: list[dict], *, save_mode: str | None = None) -> Automation:
+    save = {"button": "Save & New", "verifier": "none"}
+    if save_mode is not None:
+        save["mode"] = save_mode
     return Automation.model_validate(
         {
             "name": "fact_automation",
             "app": {"process_name": "FACTERPNG.exe"},
             "fields": [{"name": "customer", "field": "Customer"}],
             "steps": steps,
-            "save": {"button": "Save & New", "verifier": "none"},
+            "save": save,
         }
     )
 
@@ -125,7 +128,8 @@ def test_a_second_click_on_save_is_still_refused_as_a_double_click() -> None:
             [
                 {"id": "1", "action": "double_click", "button": "Save & New",
                  "checkpoint": _checkpoint()},
-            ]
+            ],
+            save_mode="after_steps",
         )
 
 
@@ -229,6 +233,7 @@ def test_a_key_step_goes_straight_to_the_keyboard(monkeypatch) -> None:
     assert result.steps_run == 1
 
 
+
 def test_a_double_click_step_clicks_the_named_control_twice(monkeypatch) -> None:
     clicked: list[tuple[int, int]] = []
     monkeypatch.setattr(
@@ -253,4 +258,52 @@ def test_a_double_click_step_clicks_the_named_control_twice(monkeypatch) -> None
     )
 
     assert result.ok, result.problems
+    assert clicked == [(60, 40)]
+
+
+def test_a_click_checks_the_screen_before_aiming_on_it(monkeypatch) -> None:
+    """A dialog the previous click opened is found by the checkpoint first.
+
+    The executor used to resolve the control before running the precondition,
+    so a button that only exists on the new dialog reported "no match in the
+    live window" on the old screen and the checkpoint never got to wait.
+    """
+    old_screen = FakeInspection([])
+    new_screen = FakeInspection(
+        [FakeCandidate("b1", "Cancel", "Button", Rect(10, 20, 110, 60))]
+    )
+    monkeypatch.setattr(form_steps, "inspect_window", lambda *a, **k: old_screen)
+    clicked: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        form_steps,
+        "click_checked",
+        lambda x, y, window, **kwargs: clicked.append((x, y)),
+    )
+    order: list[str] = []
+
+    def before_step(index: int, step: object) -> bool:
+        order.append("checkpoint")
+        return True  # the confirmed screen is a different window
+
+    def reacquire():
+        order.append("reacquire")
+        return _window(), new_screen
+
+    result = execute_form_steps(
+        [ClickStep(action="click", button="Cancel")],
+        {},
+        window=_window(),
+        inspection=old_screen,
+        labels={},
+        types={},
+        pause_after_click=0,
+        delay=0,
+        before_step=before_step,
+        reacquire=reacquire,
+    )
+
+    assert result.ok, result.problems
+    # The first re-read is the one the checkpoint asked for; the second is the
+    # engine's normal re-read after the click.
+    assert order == ["checkpoint", "reacquire", "reacquire"]
     assert clicked == [(60, 40)]

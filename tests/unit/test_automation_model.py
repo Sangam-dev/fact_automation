@@ -37,7 +37,12 @@ def sample(**overrides) -> dict:
                 "checkpoint": {"state": "05_add", "resume": "restart"},
             },
         ],
-        "save": {"button": "Save", "verifier": "row", "footprint": ["customer"]},
+        "save": {
+            "mode": "after_steps",
+            "button": "Save",
+            "verifier": "row",
+            "footprint": ["customer"],
+        },
     }
     data.update(overrides)
     return data
@@ -55,16 +60,33 @@ def test_minimal_automation_reports_its_screens_and_steps() -> None:
     assert plan.verified is False
 
 
+def test_save_mode_defaults_to_declared_steps() -> None:
+    data = sample()
+    data["save"].pop("mode")
+
+    plan = Automation.model_validate(data)
+
+    assert plan.save.mode == "steps"
+    assert plan.to_config().actions.save_after_steps is False
+
+
 def test_to_config_hands_the_plan_to_the_existing_runner() -> None:
     config = automation().to_config()
     assert isinstance(config, AgentConfig)
     assert config.actions.save_button == "Save"
     assert config.confirmation.verifier == "row"
     assert config.confirmation.footprint == ["customer"]
+    assert config.workflow.pause_after_click_seconds == 0.5
 
     steps = config.workflow.steps
     assert isinstance(steps[0], ClickStep) and steps[0].button == "Add"
     assert isinstance(steps[1], FillStep) and steps[1].key == "customer"
+
+
+def test_click_pause_is_configurable_per_automation() -> None:
+    config = automation(pause_after_click_seconds=0.2).to_config()
+
+    assert config.workflow.pause_after_click_seconds == 0.2
 
 
 def test_step_driven_save_mode_keeps_save_clicks_and_disables_auto_save() -> None:

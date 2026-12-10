@@ -205,9 +205,9 @@ class SaveSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    #: ``after_steps`` preserves the legacy runner-owned Save. ``steps`` means
-    #: the workflow contains the complete save/dialog click sequence itself.
-    mode: Literal["after_steps", "steps"] = "after_steps"
+    #: New plans finish after their declared steps. ``after_steps`` explicitly
+    #: opts into the legacy runner-owned Save.
+    mode: Literal["after_steps", "steps"] = "steps"
     button: str = "Save"
     #: Whether a run checks that the record actually landed. Turned off for an
     #: app whose save cannot be proved (a trial that refuses to write): the run
@@ -244,6 +244,7 @@ class Automation(BaseModel):
     #: checkpoint, the re-read after a click, and the wait for a learned rule.
     #: Raise it on a slow machine or a slow module; lower it to fail faster.
     wait_seconds: float = Field(default=15.0, ge=0.5, le=120)
+    pause_after_click_seconds: float = Field(default=0.5, ge=0, le=5)
     app: AppConfig
     fields: list[FieldConfig] = Field(default_factory=list)
     steps: list[AutomationStep] = Field(min_length=1)
@@ -445,7 +446,10 @@ class Automation(BaseModel):
                     "save_button": self.save.button,
                     "save_after_steps": self.save.mode == "after_steps",
                 },
-                "workflow": {"steps": steps},
+                "workflow": {
+                    "steps": steps,
+                    "pause_after_click_seconds": self.pause_after_click_seconds,
+                },
                 "confirmation": {
                     "verifier": self.save.verifier,
                     "footprint": self.save.footprint,

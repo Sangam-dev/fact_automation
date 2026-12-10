@@ -189,30 +189,55 @@ def _rect(value: Any) -> Rect | None:
     return Rect(left, top, right, bottom)
 
 
+def _inspection_controls(spec: Any, state_ids: frozenset[str] | None, limit: int) -> list:
+    if state_ids is None:
+        return spec.descendants()
+    root = spec.wrapper_object()
+    elements = root.element_info.descendants()
+    if len(elements) > limit:
+        # Preserve the normal candidate limit and order on large trees.
+        return [root.backend.generic_wrapper_class(info) for info in elements]
+    controls = []
+    for info in elements:
+        try:
+            automation_id = str(info.automation_id or "").strip().casefold()
+            if automation_id in state_ids:
+                controls.append(root.backend.generic_wrapper_class(info))
+        except Exception:
+            continue
+    return controls
+
+
 def inspect_window(
     window: WindowInfo,
     max_elements: int = 300,
     *,
     include_data_items: bool = False,
+    state_check: bool = False,
+    state_control_ids: frozenset[str] | None = None,
 ) -> UIAInspection:
     """Inspect only the target window's UIA subtree.
 
     ``include_data_items`` adds table rows and grid cells, which a browser only
     exposes as ``DataItem``. They are noise when grounding a click but they are
     the record a local Save check looks for, so they are opt-in.
+    State checks use identity and enabled status. They only need to read a
+    value when it determines whether an anonymous candidate is included.
+    ID-only state rules can restrict which controls need a detailed read.
     """
     window = _visible_window(window)
     interesting = _LABEL_TYPES | (_DATA_ITEM_TYPES if include_data_items else set())
     try:
         spec = Desktop(backend="uia").window(handle=window.handle)
         spec.wait("exists", timeout=3.0)
-        controls = spec.descendants()
+        controls = _inspection_controls(
+            spec, state_control_ids if state_check else None, max_elements
+        )
     except Exception as exc:
         raise UIAError(f"could not inspect window 0x{window.handle:X}: {exc}") from exc
 
     candidates: list[UIACandidate] = []
     live_controls: dict[str, Any] = {}
-
     for control in controls:
         if len(candidates) >= max_elements:
             break
@@ -242,7 +267,7 @@ def inspect_window(
                 )
             ):
                 continue
-            value = _read_value(control)
+            value = "" if state_check and (name or automation_id) else _read_value(control)
             if not (name or automation_id or value):
                 continue
 
@@ -253,7 +278,7 @@ def inspect_window(
                     name=name,
                     control_type=control_type,
                     automation_id=automation_id,
-                    class_name=str(getattr(info, "class_name", "") or ""),
+                    class_name="" if state_check else str(getattr(info, "class_name", "") or ""),
                     rect=bounds,
                     value=value,
                     enabled=bool(getattr(info, "enabled", True)),

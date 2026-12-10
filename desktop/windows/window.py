@@ -315,6 +315,14 @@ def pin_app_windows(process_name: str, pin: bool = True) -> list[int]:
         except Exception:
             continue
         pinned.append(window.handle)
+    if pin and pinned:
+        # A newly opened FACT window (a post-save dialog, for example) has just
+        # been lifted to the front of the topmost band, above our status pill.
+        # Put our own windows back now instead of waiting for the next input:
+        # otherwise the pill disappears and reappears as each dialog is pinned.
+        from desktop.windows.topmost import raise_our_windows
+
+        raise_our_windows()
     return pinned
 
 

@@ -9,6 +9,8 @@ import win32con
 import win32gui
 
 from desktop.windows.topmost import (
+    _covered_by_topmost,
+    _rects_overlap,
     forget_window,
     keep_above_topmost,
     raise_above_topmost,
@@ -134,3 +136,101 @@ def test_no_tick_is_scheduled_when_the_window_cannot_be_raised(
 
     assert keep_above_topmost(widget) is False
     assert not widget.after.called
+
+
+def _fake_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    above: list[tuple[bool, bool, tuple[int, int, int, int]]],
+    ours: tuple[int, int, int, int] = (1100, 12, 1500, 52),
+) -> None:
+    """Install a fake win32 z-order chain: ``(topmost, visible, rect)`` each."""
+    handles = [101 + index for index in range(len(above))]
+    by_handle = dict(zip(handles, above))
+    ours_handle = 100
+
+    def styles(handle):
+        if handle == ours_handle:
+            return win32con.WS_EX_TOPMOST
+        topmost, _visible, _rect = by_handle[handle]
+        return win32con.WS_EX_TOPMOST if topmost else 0
+
+    def visible(handle):
+        return by_handle[handle][1]
+
+    def rect(handle):
+        if handle == ours_handle:
+            return ours
+        return by_handle[handle][2]
+
+    def previous(handle):
+        if handle == ours_handle:
+            return handles[0] if handles else 0
+        index = handles.index(handle)
+        return handles[index + 1] if index + 1 < len(handles) else 0
+
+    monkeypatch.setattr(win32gui, "GetWindowLong", lambda handle, _flag: styles(handle))
+    monkeypatch.setattr(win32gui, "IsWindowVisible", visible)
+    monkeypatch.setattr(win32gui, "GetWindowRect", rect)
+    monkeypatch.setattr(win32gui, "GetWindow", lambda handle, _flag: previous(handle))
+
+
+def test_hidden_shell_helpers_above_do_not_make_a_visible_pill_re_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows keeps invisible IMEs and 1x1 helpers in the topmost band.
+
+    They are above every app but cover nothing, so treating them as "covered"
+    made the keeper re-order the pill every 400ms and flicker.
+    """
+    _fake_stack(
+        monkeypatch,
+        above=[
+            (True, False, (0, 0, 0, 0)),  # hidden IME
+            (True, True, (0, 0, 1, 1)),  # 1x1 taskbar thumbnail helper
+            (False, True, (0, 0, 1920, 1080)),  # first non-topmost window
+        ],
+    )
+
+    assert _covered_by_topmost(100) is False
+
+
+def test_a_visible_overlapping_topmost_window_still_forces_a_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_stack(
+        monkeypatch,
+        above=[(True, True, (0, 0, 1920, 1080))],
+    )
+
+    assert _covered_by_topmost(100) is True
+
+
+def test_a_window_that_is_not_topmost_always_needs_raising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(win32gui, "GetWindowLong", lambda _handle, _flag: 0)
+
+    assert _covered_by_topmost(100) is True
+
+
+def test_rectangles_must_share_pixels() -> None:
+    assert _rects_overlap((0, 0, 10, 10), (5, 5, 15, 15)) is True
+    assert _rects_overlap((0, 0, 10, 10), (10, 0, 20, 10)) is False
+    assert _rects_overlap((0, 0, 1, 1), (1100, 12, 1500, 52)) is False
+
+
+def test_a_visible_pill_that_is_already_on_top_is_not_moved_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple] = []
+    monkeypatch.setattr(win32gui, "GetAncestor", lambda handle, _flag: handle)
+    monkeypatch.setattr(win32gui, "SetWindowPos", lambda *args: calls.append(args))
+    monkeypatch.setattr(
+        "desktop.windows.topmost._covered_by_topmost", lambda _handle: False
+    )
+    widget = MagicMock()
+    widget.winfo_id.return_value = 0xAA
+
+    assert raise_above_topmost(widget) is True
+    assert calls == []

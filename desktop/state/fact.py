@@ -50,6 +50,7 @@ DEFAULT_INTERVAL_SECONDS = 0.25
 #: Waiting forever is worse than a clear "I could not read the screen", so every
 #: read runs on its own thread and this is the budget it gets.
 DETECT_SECONDS = 15.0
+_screen_read = threading.Lock()
 
 
 class FactError(RuntimeError):
@@ -115,28 +116,41 @@ def detect_state(
     from desktop.state.recognizer import UNKNOWN
 
     table = table if table is not None else load_table()
+    if not _screen_read.acquire(blocking=False):
+        return StateMatch(
+            state_id=UNKNOWN,
+            detail="a previous FACT screen read is still running",
+            read_timed_out=True,
+        )
     box: dict[str, Any] = {}
 
     def work() -> None:
-        com = _com_ready()
+        com = None
         try:
+            com = _com_ready()
             box["match"] = detect(table, process=process)
         except BaseException as exc:  # noqa: BLE001 - reported by the caller
             box["error"] = exc
         finally:
             _com_done(com)
+            _screen_read.release()
 
     thread = threading.Thread(target=work, name="fact-screen-read", daemon=True)
-    thread.start()
-    thread.join(max(0.05, seconds))
+    try:
+        thread.start()
+    except BaseException:
+        _screen_read.release()
+        raise
+    thread.join(max(0.0, seconds))
     if thread.is_alive():
         return StateMatch(
             state_id=UNKNOWN,
             detail=(
-                f"FACT did not answer Windows UI Automation within {seconds:.0f}s; "
+                f"FACT did not answer Windows UI Automation within {seconds:g}s; "
                 "a dialog may be open or the window is busy - close it by hand, "
                 "then try again"
             ),
+            read_timed_out=True,
         )
     if "error" in box:
         raise FactError(f"the screen could not be read: {box['error']}")
@@ -165,6 +179,7 @@ def wait_for_screen(
     output: Callable[[str], None] | None = None,
     expected_state: str | None = None,
     expected_handle: int | None = None,
+    initial_match: StateMatch | None = None,
 ) -> tuple[WindowInfo, StateMatch]:
     """Wait until FACT shows a screen the state table knows, then attach.
 
@@ -177,8 +192,14 @@ def wait_for_screen(
     table = table if table is not None else load_table()
     last: StateMatch | None = None
     while True:
-        match = detect_state(table)
+        budget = min(DETECT_SECONDS, max(0.0, deadline - time.monotonic()))
+        if initial_match is not None:
+            match, initial_match = initial_match, None
+        else:
+            match = detect_state(table, seconds=budget if seconds > 0 else DETECT_SECONDS)
         last = match
+        if match.read_timed_out:
+            break
 
         handle = expected_handle
         if (
@@ -210,7 +231,8 @@ def wait_for_screen(
                 # Focusing or repinning an application can reorder its sibling
                 # windows. Confirm the requested state/handle after focus and
                 # before returning a window that could receive input.
-                confirmed = detect_state(table)
+                budget = min(DETECT_SECONDS, max(0.0, deadline - time.monotonic()))
+                confirmed = detect_state(table, seconds=budget if seconds > 0 else DETECT_SECONDS)
                 confirmed_handle = (
                     int(confirmed.window.handle or 0)
                     if confirmed.window is not None
@@ -231,6 +253,8 @@ def wait_for_screen(
                 else:
                     last = confirmed
                     window = None
+                    if confirmed.read_timed_out:
+                        break
 
             if window is not None:
                 # Keep the whole app pinned, not just this window: a form FACT
@@ -243,7 +267,7 @@ def wait_for_screen(
             break
         if output is not None and last is not None:
             output(f"  waiting for a known FACT screen (now {last.state_id})")
-        sleep(interval)
+        sleep(min(interval, max(0.0, deadline - time.monotonic())))
 
     message = last.message() if last is not None else "FACT is not running"
     if expected_state is not None or expected_handle is not None:
@@ -263,6 +287,7 @@ def attach(
     seconds: float = DEFAULT_WAIT_SECONDS,
     expected_state: str | None = None,
     expected_handle: int | None = None,
+    initial_match: StateMatch | None = None,
 ) -> WindowInfo:
     """Attach to the current FACT window, optionally requiring a known screen."""
     window, _match = wait_for_screen(
@@ -271,6 +296,7 @@ def attach(
         seconds=seconds,
         expected_state=expected_state,
         expected_handle=expected_handle,
+        initial_match=initial_match,
     )
     return window
 

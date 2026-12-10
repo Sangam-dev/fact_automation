@@ -3,7 +3,7 @@
     "currency": "NPR",
     "customer_code": "CE-1008",
     "document_class": "F",
-    "remarks": "hello world" 
+    "remarks": "hello world, testing" 
   },
   "paymentMethod": "BG",
   "deliveryAddress": "Kathmandu",
@@ -17,8 +17,15 @@
     {
       "product_code": "FG-0001",
       "quantity": 400,
+      "unitcode": "BAG",
+      "rate": 0
+    },
+    {
+      "product_code": "FG-0002",
+      "quantity": 402,
       "unitcode": "MT",
       "rate": 0
     }
+
   ]
 }

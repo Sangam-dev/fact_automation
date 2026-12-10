@@ -204,26 +204,21 @@ def test_a_click_waits_for_a_configured_progress_bar(monkeypatch) -> None:
             values={candidate_id: value},
         )
 
-    screens = iter(
-        [
-            progress_inspection("p0", "0%"),
-            progress_inspection("p1", "100%"),
-            progress_inspection("p2", "100%"),
-            FakeInspection([]),
-        ]
-    )
+    initial = progress_inspection("initial", "0%")
     inspected = []
 
-    def inspect_next(_window):
-        inspection = next(screens)
-        inspected.append(inspection)
-        return inspection
+    def inspect_after_click(_window):
+        inspected.append(1)
+        return FakeInspection([])
 
     def click_after_ready(x, y, *_args, **_kwargs):
-        assert len(inspected) >= 3
+        assert initial.read_value("initial") == "100%"
         calls["clicks"].append((x, y))
 
-    monkeypatch.setattr(form_steps, "inspect_window", inspect_next)
+    def advance_progress(_seconds):
+        initial._values["initial"] = "100%"
+
+    monkeypatch.setattr(form_steps, "inspect_window", inspect_after_click)
     monkeypatch.setattr(form_steps, "click_checked", click_after_ready)
 
     result = execute_form_steps(
@@ -241,16 +236,18 @@ def test_a_click_waits_for_a_configured_progress_bar(monkeypatch) -> None:
         ],
         {},
         window=_window(),
-        inspection=progress_inspection("initial", "0%"),
+        inspection=initial,
         labels={},
         types={},
         pause_after_click=0,
-        sleep=lambda _seconds: None,
+        sleep=advance_progress,
+        output=lambda _line: None,
     )
 
     assert result.ok, result.problems
     assert result.steps_run == 1
     assert calls["clicks"] == [(230, 220)]
+    assert inspected == [1]  # Only the post-click screen refresh.
 
 
 def test_a_click_is_not_sent_when_progress_does_not_finish(monkeypatch) -> None:
@@ -844,3 +841,83 @@ def test_the_precondition_is_checked_before_the_action(monkeypatch) -> None:
 
     assert plan.ok, plan.problems
     assert order == ["check", "done"]
+
+
+def test_progress_wait_polls_live_bar_without_rebuilding_the_tree(monkeypatch) -> None:
+    _stub_input(monkeypatch)
+
+    class LiveProgress:
+        def __init__(self) -> None:
+            self.values = iter(("98", "100", "100"))
+
+        @property
+        def iface_value(self):
+            return self
+
+        @property
+        def CurrentValue(self):
+            return next(self.values, "100")
+
+    window = _window()
+    add = UIACandidate(
+        candidate_id="add",
+        name="Add",
+        control_type="Button",
+        automation_id="btnAdd",
+        class_name="",
+        rect=Rect(200, 200, 260, 240),
+        value="",
+        enabled=True,
+    )
+    progress = UIACandidate(
+        candidate_id="progress",
+        name="",
+        control_type="ProgressBar",
+        automation_id="pgbar",
+        class_name="",
+        rect=Rect(10, 10, 200, 24),
+        value="0",
+        enabled=True,
+    )
+    inspection = UIAInspection(
+        window=window,
+        candidates=(add, progress),
+        _controls={"progress": LiveProgress()},
+    )
+    scans: list[int] = []
+    messages: list[str] = []
+
+    def inspect_after_click(_window):
+        scans.append(1)
+        return inspection
+
+    monkeypatch.setattr(form_steps, "inspect_window", inspect_after_click)
+    monkeypatch.setattr(form_steps, "click_checked", lambda *_a, **_k: None)
+
+    result = execute_form_steps(
+        [
+            ClickStep(
+                action="click",
+                button="Add",
+                wait_for_progress=ProgressWait(
+                    automation_id="pgbar",
+                    target_percent=100,
+                    stable_reads=2,
+                ),
+            )
+        ],
+        {},
+        window=window,
+        inspection=inspection,
+        labels={},
+        types={},
+        pause_after_click=0,
+        settle_seconds=0,
+        sleep=lambda _seconds: None,
+        output=messages.append,
+    )
+
+    assert result.ok, result.problems
+    assert result.steps_run == 1
+    assert scans == [1]  # Only the required post-click screen refresh.
+    assert any("3 live read(s), 0 full refresh scan(s)" in line for line in messages)

@@ -35,3 +35,4 @@ config/generated/
 fact_epr_ai_automation_plan.md
 recorder.py
 docs/
+tests/

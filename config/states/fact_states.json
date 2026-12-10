@@ -23,6 +23,7 @@
       "label": "02_welcome",
       "match": {
         "auto_id": "frmSelectcompany",
+        "class_name": "",
         "title_contains": "FACT ERP.NG - Company Open",
         "require": [],
         "forbid": []
@@ -36,6 +37,7 @@
       "label": "03_entry",
       "match": {
         "auto_id": "frmMenu",
+        "class_name": "",
         "title_is": "FACT ERP.NG",
         "require": [],
         "forbid": []
@@ -49,6 +51,7 @@
       "label": "04_view",
       "match": {
         "auto_id": "40200",
+        "class_name": "",
         "title_ends_with": "View",
         "require": [
           {
@@ -79,6 +82,7 @@
       "label": "05_add",
       "match": {
         "auto_id": "40200",
+        "class_name": "",
         "title_ends_with": "Add",
         "require": [
           {
@@ -105,16 +109,87 @@
       "control_count": 266
     },
     {
-      "id": "cannot_save",
-      "label": "Cannot Save",
+      "id": "user_action",
+      "label": "User Action",
       "match": {
         "auto_id": "frmMessageBox",
+        "class_name": "",
+        "require": [
+          {
+            "auto_id": "btnYes2"
+          }
+        ],
+        "forbid": []
+      },
+      "provisional": true,
+      "samples": 1,
+      "control_count": 7
+    },
+    {
+      "id": "saved_message",
+      "label": "Saved Message",
+      "match": {
+        "auto_id": "frmMessageBox",
+        "class_name": "",
+        "require": [
+          {
+            "auto_id": "btnOk"
+          }
+        ],
+        "forbid": []
+      },
+      "provisional": true,
+      "samples": 1,
+      "control_count": 7
+    },
+    {
+      "id": "message_box",
+      "label": "Message Box",
+      "match": {
+        "auto_id": "frmMessageBox",
+        "class_name": "",
         "require": [],
         "forbid": []
       },
       "provisional": true,
       "samples": 1,
       "control_count": 7
+    },
+    {
+      "id": "confirm_save",
+      "label": "Confirm Save",
+      "match": {
+        "auto_id": "frmTerms",
+        "class_name": "",
+        "require": [],
+        "forbid": []
+      },
+      "provisional": true,
+      "samples": 1,
+      "control_count": 17
+    },
+    {
+      "id": "print_window",
+      "label": "Print Window",
+      "match": {
+        "auto_id": "frmOnlinePrintDesignSelection",
+        "class_name": "",
+        "require": [
+          {
+            "name": "Up"
+          },
+          {
+            "name": "Down"
+          },
+          {
+            "auto_id": "btnPictureCancel"
+          }
+        ],
+        "forbid": []
+      },
+      "provisional": true,
+      "samples": 1,
+      "control_count": 26
     }
   ]
 }

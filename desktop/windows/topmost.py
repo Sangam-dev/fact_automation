@@ -41,8 +41,62 @@ def _flags() -> int:
     return flags
 
 
+def _rects_overlap(
+    first: tuple[int, int, int, int], second: tuple[int, int, int, int]
+) -> bool:
+    """True when two ``(left, top, right, bottom)`` rectangles share pixels."""
+    return (
+        first[0] < second[2]
+        and second[0] < first[2]
+        and first[1] < second[3]
+        and second[1] < first[3]
+    )
+
+
+def _covered_by_topmost(handle: int) -> bool:
+    """True when a visible topmost window that overlaps *handle* is above it.
+
+    It is not enough to look at the immediate z-order neighbour. Windows keeps
+    invisible IME windows, hidden foreground-staging helpers and 1x1 shell
+    thumbnails in the topmost band above every application. Treating those as
+    "covering us" made the keeper call ``SetWindowPos`` every tick for a window
+    that was already fully visible, which made the status pill flicker.
+
+    The topmost band is contiguous, so the walk stops at the first window that
+    is not topmost. Only a visible window whose rectangle actually intersects
+    ours can hide us.
+    """
+    try:
+        import win32con
+        import win32gui
+
+        style = win32gui.GetWindowLong(handle, win32con.GWL_EXSTYLE)
+        if not (style & win32con.WS_EX_TOPMOST):
+            return True
+        ours = win32gui.GetWindowRect(handle)
+        if ours[2] <= ours[0] or ours[3] <= ours[1]:
+            return True
+
+        above = win32gui.GetWindow(handle, win32con.GW_HWNDPREV)
+        while above:
+            above_style = win32gui.GetWindowLong(above, win32con.GWL_EXSTYLE)
+            if not (above_style & win32con.WS_EX_TOPMOST):
+                return False
+            if win32gui.IsWindowVisible(above):
+                rect = win32gui.GetWindowRect(above)
+                if _rects_overlap(rect, ours):
+                    return True
+            above = win32gui.GetWindow(above, win32con.GW_HWNDPREV)
+        return False
+    except Exception:
+        # Cannot tell: raising again is harmless, staying buried is not.
+        return True
+
+
 def _raise(handle: int) -> bool:
     """Put one window at the front of the topmost band, without focus."""
+    if not _covered_by_topmost(handle):
+        return True
     try:
         import win32con
         import win32gui

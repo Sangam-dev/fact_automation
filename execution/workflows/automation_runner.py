@@ -60,12 +60,18 @@ from core.automation.resume import ResumePlan, plan_resume
 from core.config import AgentConfig
 from core.runtime.errors import RunnerAborted
 from core.safety.controller import SafetyController
-from desktop.state.fact import FactError, attach as attach_fact, detect_state
+from desktop.state.fact import (
+    DETECT_SECONDS,
+    FactError,
+    attach as attach_fact,
+    detect_state,
+    window_for,
+)
 from desktop.state.recognizer import StateMatch
 from desktop.state.states import StateTable, StateTableError, load_state_table
 from desktop.types import WindowInfo
 from desktop.uia.uia import UIAError, UIAInspection, inspect_window
-from desktop.windows.window import WindowError
+from desktop.windows.window import WindowError, is_foreground, keep_windows_pinned
 from desktop.input.input import (
     InputError,
     click_checked,
@@ -79,7 +85,7 @@ from execution.actions.engine import (
     execute_form_steps,
 )
 from execution.verification.controls import resolve_page_target
-from execution.actions.models import FormStep
+from execution.actions.models import ClickStep, DoubleClickStep, FormStep
 from execution.verification.confirmation import SaveConfirmer
 from execution.workflows.runner import (
     COMPLETED,
@@ -167,7 +173,7 @@ def _screen_note(detect_now: Callable[[], StateMatch]) -> str:
 
 
 def _wait_for_state(
-    detect_now: Callable[[], StateMatch],
+    read_state: Callable[[float], StateMatch],
     expected: str,
     *,
     seconds: float,
@@ -175,19 +181,23 @@ def _wait_for_state(
     sleep: Callable[[float], None],
 ) -> StateMatch:
     """Read the screen until it shows ``expected``, or the time runs out."""
-    match = detect_now()
-    waited = 0.0
-    while match.state_id != expected and waited < seconds:
-        step = interval if interval > 0 else seconds
-        sleep(step)
-        waited += step
-        match = detect_now()
-    return match
+    deadline = time.monotonic() + seconds
+    budget = min(DETECT_SECONDS, seconds) if seconds > 0 else DETECT_SECONDS
+    while True:
+        match = read_state(budget)
+        remaining = deadline - time.monotonic()
+        if match.state_id == expected or match.read_timed_out or remaining <= 0:
+            return match
+        sleep(min(interval, remaining) if interval > 0 else remaining)
+        budget = min(DETECT_SECONDS, deadline - time.monotonic())
+        if budget <= 0:
+            return match
 
 
-_IDLE_TIMEOUT_STATE = "cannot_save"
+
 _IDLE_TIMEOUT_TITLE = "Message Box"
 _IDLE_TIMEOUT_WINDOW_ID = "frmMessageBox"
+_IDLE_TIMEOUT_MESSAGE_STATES = frozenset({"message_box", "saved_message"})
 _IDLE_TIMEOUT_BODY_ID = "lblDetail"
 _IDLE_TIMEOUT_OK_ID = "btnOk"
 _IDLE_TIMEOUT_LOGIN_STATE = "01_login"
@@ -206,15 +216,22 @@ class _IdleTimeoutRestartDeclined(RuntimeError):
     """The user chose not to restart after FACT timed out."""
 
 
-def _is_idle_timeout_dialog(screen: StateMatch) -> bool:
+def _is_timeout_message_box_candidate(screen: StateMatch) -> bool:
     window = screen.window
     return bool(
-        screen.state_id == _IDLE_TIMEOUT_STATE
-        and window is not None
+        window is not None
         and bool(window.handle)
         and window.title.strip().casefold() == _IDLE_TIMEOUT_TITLE.casefold()
         and window.auto_id.strip().casefold() == _IDLE_TIMEOUT_WINDOW_ID.casefold()
     )
+
+
+class _NotIdleTimeoutDialog(RuntimeError):
+    """The FACT Message Box is a workflow dialog, not the session timeout."""
+
+
+class _IdleTimeoutRestartConfirmationMissing(RuntimeError):
+    """Recorded progress needs a human restart decision."""
 
 
 def _dismiss_idle_timeout_dialog(
@@ -224,16 +241,18 @@ def _dismiss_idle_timeout_dialog(
     table: StateTable,
     wait_seconds: float,
     interval: float,
-    detect_now: Callable[[], StateMatch],
+    read_state: Callable[[float], StateMatch],
     attach: Callable[..., WindowInfo],
     inspect: Callable[[WindowInfo], UIAInspection],
     sleep: Callable[[float], None],
     output: Callable[[str], None],
     controller: SafetyController | None,
     confirm_restart: Callable[[], bool] | None = None,
-) -> StateMatch:
-    """Acknowledge only the captured idle-timeout dialog and require Login after."""
-    if not _is_idle_timeout_dialog(screen) or screen.window is None:
+    require_confirmation: bool = False,
+    can_start_from_login: bool = True,
+) -> StateMatch | None:
+    """Acknowledge the exact timeout notice, leaving other Message Boxes alone."""
+    if not _is_timeout_message_box_candidate(screen) or screen.window is None:
         raise _IdleTimeoutRecoveryError("the window is not the known FACT timeout dialog")
     if _IDLE_TIMEOUT_LOGIN_STATE not in table.ids():
         raise _IdleTimeoutRecoveryError(
@@ -269,13 +288,19 @@ def _dismiss_idle_timeout_dialog(
         and candidate.control_type == "Text"
     ]
     if len(details) != 1:
-        raise _IdleTimeoutRecoveryError(
-            "the Message Box did not expose one unique idle-timeout message"
+        raise _NotIdleTimeoutDialog(
+            "the Message Box does not expose the timeout notice control"
         )
     body = " ".join(f"{details[0].name} {details[0].value}".casefold().split())
     if not all(phrase in body for phrase in _IDLE_TIMEOUT_TEXT):
-        raise _IdleTimeoutRecoveryError(
+        raise _NotIdleTimeoutDialog(
             "the Message Box text is not the known 10-minute logout notice"
+        )
+
+    if not can_start_from_login:
+        raise _IdleTimeoutRecoveryError(
+            "this automation does not start from the registered login state; "
+            "the timeout dialog was left untouched"
         )
 
     buttons = [
@@ -288,6 +313,11 @@ def _dismiss_idle_timeout_dialog(
     if len(buttons) != 1:
         raise _IdleTimeoutRecoveryError(
             "the timeout notice did not expose one enabled btnOk control"
+        )
+    if require_confirmation and confirm_restart is None:
+        raise _IdleTimeoutRestartConfirmationMissing(
+            "FACT timed out with recorded progress, but no restart confirmation "
+            "dialog is available. The dialog and progress were left untouched."
         )
     if confirm_restart is not None:
         try:
@@ -312,7 +342,7 @@ def _dismiss_idle_timeout_dialog(
     output("  FACT 10-minute timeout confirmed; clicked its OK button once")
     try:
         recovered = _wait_for_state(
-            detect_now,
+            read_state,
             _IDLE_TIMEOUT_LOGIN_STATE,
             seconds=wait_seconds,
             interval=interval,
@@ -328,7 +358,7 @@ def _dismiss_idle_timeout_dialog(
             "the timeout was acknowledged, but FACT did not return to the "
             f"known login screen ({recovered.message()})"
         )
-    if _IDLE_TIMEOUT_STATE in recovered.stack:
+    if _IDLE_TIMEOUT_MESSAGE_STATES.intersection(recovered.stack):
         raise _IdleTimeoutRecoveryError(
             "the login screen appeared, but the timeout Message Box is still "
             "open behind it"
@@ -430,7 +460,11 @@ def run_automation(
     # be told to wait longer without editing code; a caller that passes a value
     # explicitly (tests, a future --wait flag) still wins.
     wait_seconds = plan.wait_seconds if checkpoint_seconds is None else checkpoint_seconds
-    detect_now = detector or (lambda: detect_state(table))
+    def read_state(seconds: float) -> StateMatch:
+        return detector() if detector is not None else detect_state(table, seconds=seconds)
+
+    def detect_now() -> StateMatch:
+        return read_state(DETECT_SECONDS)
 
     try:
         item = load_progress(name, progress_root)
@@ -504,23 +538,11 @@ def run_automation(
     if item is None:
         item = new_progress(name, values, rows=rows, when=_now())
 
+    initial_read_started = time.monotonic()
     screen = detect_now()
-    if _is_idle_timeout_dialog(screen):
+    output(f"  initial screen recognition: {time.monotonic() - initial_read_started:.2f}s")
+    if _is_timeout_message_box_candidate(screen):
         has_recorded_progress = item.cursor > 0 or bool(item.completed)
-        if not plan.steps or plan.steps[0].checkpoint.state != _IDLE_TIMEOUT_LOGIN_STATE:
-            return _blocked(
-                name,
-                "FACT's 10-minute timeout returns to login, but this automation "
-                "does not start from the registered login state; nothing was clicked.",
-                progress=item,
-            )
-        if has_recorded_progress and confirm_timeout_restart is None:
-            return _blocked(
-                name,
-                "FACT timed out with recorded progress, but no restart confirmation "
-                "dialog is available. The dialog and progress were left untouched.",
-                progress=item,
-            )
         if controller is not None and not controller.check():
             return AutomationRun(
                 status=STOPPED,
@@ -529,13 +551,13 @@ def run_automation(
                 progress=item,
             )
         try:
-            screen = _dismiss_idle_timeout_dialog(
+            recovered = _dismiss_idle_timeout_dialog(
                 screen,
                 config=config,
                 table=table,
                 wait_seconds=wait_seconds,
                 interval=checkpoint_interval,
-                detect_now=detect_now,
+                read_state=read_state,
                 attach=attach,
                 inspect=inspect,
                 sleep=sleep,
@@ -544,7 +566,27 @@ def run_automation(
                 confirm_restart=(
                     confirm_timeout_restart if has_recorded_progress else None
                 ),
+                require_confirmation=has_recorded_progress,
+                can_start_from_login=(
+                    bool(plan.steps)
+                    and plan.steps[0].checkpoint.state == _IDLE_TIMEOUT_LOGIN_STATE
+                ),
             )
+        except _NotIdleTimeoutDialog:
+            if screen.state_id not in set(plan.state_ids()):
+                return _blocked(
+                    name,
+                    "the FACT Message Box is not the 10-minute timeout and its "
+                    f"state {screen.state_id!r} is not a workflow checkpoint; "
+                    "nothing was clicked",
+                    progress=item,
+                )
+            output(
+                "  FACT Message Box is not the 10-minute timeout; "
+                "checking it as the workflow's registered state"
+            )
+        except _IdleTimeoutRestartConfirmationMissing as exc:
+            return _blocked(name, str(exc), progress=item)
         except _IdleTimeoutRestartDeclined:
             return _blocked(
                 name,
@@ -565,21 +607,24 @@ def run_automation(
                 f"FACT's timeout dialog was not safely recovered: {exc}",
                 progress=item,
             )
-        if has_recorded_progress:
-            try:
-                clear_progress(name, progress_root)
-            except ProgressError as exc:
-                return _blocked(
-                    name,
-                    "FACT returned to login, but the old local progress could not "
-                    f"be cleared: {exc}",
-                    progress=item,
-                )
-            item = new_progress(name, values, rows=rows, when=_now())
-            output(
-                "  confirmed restart: cleared this automation's local progress "
-                "and will begin again from login"
-            )
+        else:
+            if recovered is not None:
+                screen = recovered
+                if has_recorded_progress:
+                    try:
+                        clear_progress(name, progress_root)
+                    except ProgressError as exc:
+                        return _blocked(
+                            name,
+                            "FACT returned to login, but the old local progress "
+                            f"could not be cleared: {exc}",
+                            progress=item,
+                        )
+                    item = new_progress(name, values, rows=rows, when=_now())
+                    output(
+                        "  confirmed restart: cleared this automation's local "
+                        "progress and will begin again from login"
+                    )
 
     if not screen.known:
         return _blocked(
@@ -640,6 +685,20 @@ def run_automation(
             resume=resume,
         )
 
+    steps = plan.steps
+    once_steps, row_steps = plan.split_steps()
+    checkpoint_handoff = (
+        execute is execute_form_steps
+        and bool(config.app.process_name)
+        and plan.save.mode == "steps"
+        and not row_steps
+        and not (rules and rules.rules)
+        and all(
+            step.action in {"click", "double_click", "run"} and not step.optional
+            for step in steps
+        )
+    )
+    started = time.monotonic()
     try:
         start_state = plan.steps[resume.index].checkpoint.state
         start_handle = (
@@ -647,16 +706,49 @@ def run_automation(
             if screen.window is not None and screen.window.handle
             else None
         )
-        # Keep the window that established the resume decision. FACT often has
-        # multiple pinned top-level windows; a generic reattach could select
-        # the main menu after we chose a form step.
-        window = attach(
-            config.app,
-            seconds=wait_seconds,
-            expected_state=start_state,
-            expected_handle=start_handle,
+        window = None
+        attach_options = {}
+        if (
+            checkpoint_handoff and attach is attach_fact
+            and steps[resume.index].action in {"click", "double_click"}
+            and screen.state_id == start_state and start_handle
+        ):
+            # The first click will check the live state again. If the same
+            # window is already in front, preparing the guard needs only a
+            # native window snapshot and pinning, not a UIA attach round trip.
+            if is_foreground(start_handle):
+                try:
+                    live = window_for(screen)
+                except FactError:
+                    live = None
+                if (
+                    live is not None and screen.window is not None
+                    and live.title == screen.window.title
+                    and live.class_name == screen.window.class_name
+                    and live.process_name.casefold().removesuffix(".exe")
+                    == config.app.process_name.casefold().removesuffix(".exe")
+                    and is_foreground(live.handle)
+                ):
+                    window = live
+                    if config.app.pin_window:
+                        keep_windows_pinned(window.process_name)
+            # A focus change still requires live confirmation of the exact
+            # state and handle inside attach.
+            attach_options["initial_match"] = screen
+        if window is None:
+            window = attach(
+                config.app,
+                seconds=wait_seconds,
+                expected_state=start_state,
+                expected_handle=start_handle,
+                **attach_options,
+            )
+        # In a click/script plan the first click acquires its own inspected
+        # window at the checkpoint, and scripts attach to their own forms.
+        inspection = (
+            UIAInspection(window=window, candidates=(), _controls={})
+            if checkpoint_handoff else inspect(window)
         )
-        inspection = inspect(window)
     except (FactError, WindowError, UIAError) as exc:
         return AutomationRun(
             status=FAILED,
@@ -666,6 +758,7 @@ def run_automation(
             resume=resume,
             progress=item,
         )
+    output(f"  initial screen attach: {time.monotonic() - started:.2f}s")
 
     # FACT swaps windows between screens (Login -> Main, View -> Add). The
     # executor is handed a refresh hook so a click that replaces the window is
@@ -676,6 +769,7 @@ def run_automation(
     }
 
     def refresh() -> tuple[WindowInfo, UIAInspection]:
+        started = time.monotonic()
         try:
             fresh_window = attach(config.app, seconds=wait_seconds)
             fresh_inspection = inspect(fresh_window)
@@ -683,6 +777,7 @@ def run_automation(
             raise UIAError(str(exc)) from exc
         screen_state["window"] = fresh_window
         screen_state["inspection"] = fresh_inspection
+        output(f"  screen refresh: {time.monotonic() - started:.2f}s")
         return fresh_window, fresh_inspection
 
     def _apply_rule(spot: str, expected: str, match: StateMatch) -> bool:
@@ -760,7 +855,7 @@ def run_automation(
             inspection = screen_state["inspection"]
         wanted = rule.expect or expected
         recovered = _wait_for_state(
-            detect_now,
+            read_state,
             wanted,
             seconds=wait_seconds,
             interval=checkpoint_interval,
@@ -797,27 +892,33 @@ def run_automation(
                 progress=item,
             )
 
-    steps = plan.steps
-    once_steps, row_steps = plan.split_steps()
     config_steps = list(config.workflow.steps)
     once_config = config_steps[: len(once_steps)]
     row_config = config_steps[len(once_steps) :]
 
-    def _checkpoint(offset: int, where: str = "") -> Callable[[int, FormStep], None]:
+    def _checkpoint(
+        offset: int, where: str = ""
+    ) -> Callable[[int, FormStep], bool | UIAInspection]:
         """Hold a step until the screen it belongs on is actually showing.
 
         A checkpoint is a precondition, not a promise: clicking "Add" is
         *followed* by a different screen, so checking afterwards would fail
         every navigation step in the plan. Nothing has run when this raises.
+
+        A checked click may receive its fresh inspection directly. The
+        traditional path returns ``True`` when the screen is a different window from
+        the one the executor is holding; the executor then re-reads before it
+        aims, so a click after a modal transition cannot use the old window's
+        coordinates.
         """
 
-        def checkpoint_before(position: int, _step: FormStep) -> None:
+        def checkpoint_before(position: int, step: FormStep) -> bool | UIAInspection:
             record = steps[offset + position - 1]
             expected = record.checkpoint.state
             spot = f"{where}, step {position}" if where else f"step {offset + position}"
             checkpoint_started = time.monotonic()
             match = _wait_for_state(
-                detect_now,
+                read_state,
                 expected,
                 seconds=wait_seconds,
                 interval=checkpoint_interval,
@@ -825,8 +926,11 @@ def run_automation(
             )
             checkpoint_elapsed = time.monotonic() - checkpoint_started
             if match.state_id != expected:
-                if _apply_rule(spot, expected, match):
-                    return
+                if not match.read_timed_out and _apply_rule(spot, expected, match):
+                    # The rule clicked and re-read the screen, so the executor's
+                    # inspection is stale even if the recovered handle is the
+                    # same. Ask it to re-read before it aims.
+                    return True
                 raise CheckpointError(
                     f"{spot} ({record.id}) belongs on {expected!r}, but the "
                     f"screen is {match.state_id}: {match.message()}. Nothing was "
@@ -838,6 +942,48 @@ def run_automation(
                 f"  checkpoint {expected}: ok ({spot}, "
                 f"{checkpoint_elapsed:.2f}s)"
             )
+            if checkpoint_handoff and isinstance(step, (ClickStep, DoubleClickStep)):
+                started = time.monotonic()
+                try:
+                    live_window = window_for(match)
+                    actual_process = live_window.process_name.casefold().removesuffix(".exe")
+                    expected_process = config.app.process_name.casefold().removesuffix(".exe")
+                    if (
+                        actual_process != expected_process
+                        or match.window is None
+                        or live_window.title != match.window.title
+                        or live_window.class_name != match.window.class_name
+                    ):
+                        raise UIAError("the checkpoint window changed before inspection")
+                    if config.app.require_foreground and not is_foreground(live_window.handle):
+                        # Focusing a FACT modal can change the state. Confirm
+                        # the same state and handle if focus has to be moved.
+                        live_window = attach(
+                            config.app,
+                            seconds=wait_seconds,
+                            expected_state=expected,
+                            expected_handle=live_window.handle,
+                        )
+                    checked = inspect(live_window)
+                except (FactError, WindowError) as exc:
+                    raise UIAError(str(exc)) from exc
+                screen_state["window"] = checked.window
+                screen_state["inspection"] = checked
+                output(f"  {spot}: inspect checkpoint window {time.monotonic() - started:.2f}s")
+                return checked
+            current = screen_state.get("window")
+            confirmed = (
+                int(match.window.handle or 0)
+                if match.window is not None
+                else 0
+            )
+            if (
+                current is not None
+                and confirmed
+                and int(getattr(current, "handle", 0)) != confirmed
+            ):
+                return True
+            return False
 
         return checkpoint_before
 
@@ -885,6 +1031,7 @@ def run_automation(
             before_step=_checkpoint(offset, where) if stage_steps else None,
             on_step=_record(offset) if stage_steps else None,
             reacquire=refresh if stage_steps else None,
+            checkpoint_handoff=checkpoint_handoff,
             sleep=sleep,
             output=output,
         )

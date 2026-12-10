@@ -22,6 +22,7 @@ from typing import Any, cast
 import pytest
 
 from core.automation.model import Automation, AutomationStep
+from core.runtime.errors import RunnerAborted
 from core.config import AgentConfig
 from desktop.state.recognizer import StateMatch
 from desktop.state.states import StateTable
@@ -248,21 +249,34 @@ def test_the_script_runs_and_the_plan_continues_after_it(
     assert clicked == [(60, 40)]
 
 
-def test_consecutive_scripts_skip_the_redundant_intermediate_screen_scan(
+def test_consecutive_scripts_checkpoint_in_order_without_duplicate_scan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        form_steps, "script_command", lambda *_args, **_kwargs: (["script"], "")
-    )
-    monkeypatch.setattr(
-        form_steps, "run_script", lambda *_args, **_kwargs: (False, "")
-    )
-    checked: list[int] = []
-    refreshed: list[int] = []
+    events: list[tuple[str, int | str]] = []
     inspection = FakeInspection()
 
+    monkeypatch.setattr(
+        form_steps,
+        "script_command",
+        lambda step, **_kwargs: ([step.script], ""),
+    )
+    monkeypatch.setattr(
+        form_steps,
+        "run_script",
+        lambda command, **_kwargs: (
+            events.append(("run", command[0])) or (False, "")
+        ),
+    )
+
+    def checkpoint(index: int, _step: ScriptStep) -> bool:
+        events.append(("checkpoint", index))
+        return False
+
+    def record(index: int, _step: ScriptStep) -> None:
+        events.append(("record", index))
+
     def reacquire():
-        refreshed.append(1)
+        events.append(("scan", "full"))
         return _window(), cast(UIAInspection, inspection)
 
     result = execute_form_steps(
@@ -275,7 +289,8 @@ def test_consecutive_scripts_skip_the_redundant_intermediate_screen_scan(
         inspection=cast(UIAInspection, inspection),
         labels={},
         types={},
-        before_step=lambda index, _step: checked.append(index),
+        before_step=checkpoint,
+        on_step=record,
         reacquire=reacquire,
         settle_seconds=0,
         output=lambda _line: None,
@@ -283,10 +298,15 @@ def test_consecutive_scripts_skip_the_redundant_intermediate_screen_scan(
 
     assert result.ok, result.problems
     assert result.steps_run == 2
-    assert checked == [1, 2]
-    # The second script's precondition remains; only the redundant read after
-    # the first script is skipped. The final read is still needed for Save.
-    assert refreshed == [1]
+    assert events == [
+        ("checkpoint", 1),
+        ("run", "first.py"),
+        ("record", 1),
+        ("checkpoint", 2),
+        ("run", "second.py"),
+        ("record", 2),
+        ("scan", "full"),
+    ]
 
 
 def test_a_script_that_fails_stops_the_plan_before_the_next_step(
@@ -308,6 +328,18 @@ def test_a_script_that_fails_stops_the_plan_before_the_next_step(
     assert "exited with code 3" in result.problems[0]
     assert "the grid is not on screen" in result.problems[0]
     assert clicked == []
+
+
+def test_a_script_stopped_by_the_hotkey_aborts_the_run(
+    tmp_path: Path,
+) -> None:
+    script = _script_file(
+        tmp_path,
+        'print("STOPPED: stopped from the automation hotkey during focusing customer_code"); raise SystemExit(1)',
+    )
+
+    with pytest.raises(RunnerAborted, match="stopped from the automation hotkey"):
+        _run(tmp_path, script, values_file=None, args=[])
 
 
 def test_an_optional_script_that_fails_is_skipped(
@@ -403,8 +435,10 @@ def test_the_draft_keeps_the_script_as_a_run_step_on_the_screen_it_opens() -> No
 
     draft = draft_automation(config, name="sale_order", entry_state="04_view")
 
-    assert [step.action for step in draft.steps] == ["click", "run"]
+    assert [step.action for step in draft.steps] == ["click", "run", "click"]
     assert draft.steps[1].script == SCRIPT
+    assert draft.steps[2].button == "Save"
+    assert draft.save.mode == "steps"
     assert draft.steps[1].checkpoint.resume == "restart"
     payload = _step_payload(
         ScriptStep(action="run", script=SCRIPT, args=["{values_file}"]),
@@ -452,7 +486,7 @@ def test_registering_proves_the_script_from_a_clean_form(
     tmp_path: Path,
 ) -> None:
     screen = _Screen()
-    executor = _Executor(screen, ["04_view", "05_add"])
+    executor = _Executor(screen, ["04_view", "05_add", "05_add"])
     closed: list[str] = []
     config_path = tmp_path / "workflow.json"
     config_path.write_text(
@@ -519,7 +553,7 @@ def test_a_plan_without_a_script_is_proved_without_closing_anything(
     tmp_path: Path,
 ) -> None:
     screen = _Screen()
-    executor = _Executor(screen, ["04_view", "05_add"])
+    executor = _Executor(screen, ["04_view", "05_add", "05_add"])
     closed: list[str] = []
     config_path = tmp_path / "workflow.json"
     config_path.write_text(

@@ -123,7 +123,10 @@ def _wait(controller: SafetyController | None, seconds: float) -> bool:
 
 
 def _progress_percent(
-    inspection: UIAInspection, automation_id: str
+    inspection: UIAInspection,
+    automation_id: str,
+    *,
+    use_snapshot_on_error: bool = True,
 ) -> tuple[float | None, str]:
     """Read one live UIA progress value as a percentage."""
     matches = [
@@ -140,7 +143,12 @@ def _progress_percent(
     candidate = matches[0]
     try:
         raw = inspection.read_value(candidate.candidate_id)
-    except (UIAError, AttributeError):
+    except (UIAError, AttributeError) as exc:
+        if not use_snapshot_on_error:
+            return (
+                None,
+                f"ProgressBar id={automation_id!r} could not be read live: {exc}",
+            )
         raw = candidate.value
     match = re.search(r"[-+]?\d+(?:[.,]\d+)?", str(raw or ""))
     if match is None:
@@ -298,9 +306,10 @@ def execute_form_steps(
     values_file: str | Path | None = None,
     job_id: str = "",
     script_cwd: str | Path | None = None,
-    before_step: Callable[[int, FormStep], None] | None = None,
+    before_step: Callable[[int, FormStep], bool | UIAInspection] | None = None,
     on_step: Callable[[int, FormStep], None] | None = None,
     reacquire: Callable[[], tuple[WindowInfo, UIAInspection]] | None = None,
+    checkpoint_handoff: bool = False,
     sleep: Callable[[float], None] = time.sleep,
     output: Callable[[str], None] = print,
 ) -> PlanResult:
@@ -320,6 +329,9 @@ def execute_form_steps(
     ``before_step`` is called before a step does anything - a precondition, so
     an exception from it runs nothing - and ``on_step`` after it genuinely
     finished, which is where a caller records its checkpoint.
+    A checkpoint can supply the inspection for a checked click. With
+    ``checkpoint_handoff``, adjacent click and script steps omit the eager
+    refresh and let the next checkpoint establish the live target.
 
     ``values_file`` and ``job_id`` are what a ``run`` step's placeholders stand
     for; ``script_cwd`` is where a script is started (the project root). A
@@ -347,6 +359,7 @@ def execute_form_steps(
         inspection = inspect_window(window)
         return inspection
 
+
     def screen_when_drawn(seconds: float) -> UIAInspection:
         """Re-read the screen, waiting while the window it lands on is opening.
 
@@ -364,14 +377,40 @@ def execute_form_steps(
                     raise
                 sleep(SETTLE_POLL_SECONDS)
 
+    def defer_to_next_checkpoint(index: int) -> bool:
+        if (
+            checkpoint_handoff
+            and before_step is not None
+            and index < len(steps)
+            and isinstance(steps[index], (ClickStep, DoubleClickStep, ScriptStep))
+        ):
+            # FACT can destroy the old window as soon as input is sent.
+            guard.set_window(None)
+            return True
+        return False
+
+    def inspect_checkpoint(index: int, step: FormStep) -> UIAInspection:
+        assert before_step is not None
+        nonlocal window
+        checked = before_step(index, step)
+        if isinstance(checked, UIAInspection):
+            window = checked.window
+            guard.set_window(window)
+            return checked
+        if checked:
+            return screen_when_drawn(settle_seconds)
+        return inspection
+
     def target_when_drawn(
-        label: str, control_types: Sequence[str], seconds: float
+        label: str, control_types: Sequence[str], seconds: float,
+        refresh_target: Callable[[], UIAInspection] | None = None,
     ) -> tuple[ResolvedTarget | None, str]:
         """Resolve a control, waiting for a form that is still being drawn.
 
         The same rule as :func:`screen_when_drawn`, one level down: the window
         is there but the field the step types into has not been painted yet.
         """
+        nonlocal inspection
         deadline = time.monotonic() + max(0.0, seconds)
         while True:
             found, warning = resolve_page_target(
@@ -381,7 +420,7 @@ def execute_form_steps(
                 return found, warning
             sleep(SETTLE_POLL_SECONDS)
             try:
-                read_again()
+                inspection = refresh_target() if refresh_target is not None else read_again()
             except UIAError:
                 # The window went away while we looked: keep waiting for it.
                 continue
@@ -397,6 +436,10 @@ def execute_form_steps(
         stable_since: float | None = None
         last_value: float | None = None
         last_issue = "no progress reading yet"
+        live_reads = 0
+        refresh_scans = 0
+        max_live_read_seconds = 0.0
+        max_refresh_scan_seconds = 0.0
         output(
             f"  step {step_number}: waiting for progress bar "
             f"{condition.automation_id!r} to reach {condition.target_percent:g}%"
@@ -404,42 +447,64 @@ def execute_form_steps(
 
         while True:
             guard.check(f"stopped while waiting for progress before step {step_number}")
-            try:
-                # This is a readiness wait on the existing View window, not a
-                # screen transition. Re-read that exact handle to avoid switching
-                # to another FACT window while its list is still loading.
-                inspection = inspect_window(window)
-            except UIAError as exc:
-                last_issue = str(exc)
+            read_started = time.monotonic()
+            last_value, issue = _progress_percent(
+                inspection,
+                condition.automation_id,
+                use_snapshot_on_error=False,
+            )
+            live_reads += 1
+            max_live_read_seconds = max(
+                max_live_read_seconds, time.monotonic() - read_started
+            )
+
+            if issue:
+                # The progress control can be recreated while FACT refreshes
+                # the list. Rebuild the tree only when the cached live element
+                # is missing or unreadable, not on every poll.
+                scan_started = time.monotonic()
+                refresh_scans += 1
+                try:
+                    inspection = inspect_window(window)
+                    last_value, issue = _progress_percent(
+                        inspection, condition.automation_id
+                    )
+                except UIAError as exc:
+                    last_value = None
+                    issue = str(exc)
+                finally:
+                    max_refresh_scan_seconds = max(
+                        max_refresh_scan_seconds,
+                        time.monotonic() - scan_started,
+                    )
+
+            if issue:
+                last_issue = issue
+            if last_value is not None and last_value >= condition.target_percent:
+                if stable_reads == 0:
+                    stable_since = time.monotonic()
+                stable_reads += 1
+                if stable_reads >= condition.stable_reads:
+                    now = time.monotonic()
+                    stable_elapsed = (
+                        now - stable_since if stable_since is not None else 0.0
+                    )
+                    output(
+                        f"  step {step_number}: progress is "
+                        f"{last_value:g}% (ready in "
+                        f"{now - wait_started:.2f}s; "
+                        f"{condition.target_percent:g}% confirmed over "
+                        f"{stable_elapsed:.2f}s; {live_reads} live read(s), "
+                        f"{refresh_scans} full refresh scan(s), "
+                        f"max live read {max_live_read_seconds:.3f}s, "
+                        f"max refresh {max_refresh_scan_seconds:.3f}s)"
+                    )
+                    return True
+            else:
                 stable_reads = 0
                 stable_since = None
-            else:
-                last_value, issue = _progress_percent(
-                    inspection, condition.automation_id
-                )
-                if issue:
-                    last_issue = issue
-                if last_value is not None and last_value >= condition.target_percent:
-                    if stable_reads == 0:
-                        stable_since = time.monotonic()
-                    stable_reads += 1
-                    if stable_reads >= condition.stable_reads:
-                        now = time.monotonic()
-                        stable_elapsed = (
-                            now - stable_since if stable_since is not None else 0.0
-                        )
-                        output(
-                            f"  step {step_number}: progress is "
-                            f"{last_value:g}% (ready in "
-                            f"{now - wait_started:.2f}s; 100% confirmed over "
-                            f"{stable_elapsed:.2f}s)"
-                        )
-                        return True
-                else:
-                    stable_reads = 0
-                    stable_since = None
-                    if last_value is not None:
-                        last_issue = f"currently {last_value:g}%"
+                if last_value is not None:
+                    last_issue = f"currently {last_value:g}%"
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -453,7 +518,10 @@ def execute_form_steps(
                     f"{condition.automation_id!r} did not reach "
                     f"{condition.target_percent:g}% within "
                     f"{condition.timeout_seconds:g}s ({current}); "
-                    f"{button_label!r} was not clicked"
+                    f"{button_label!r} was not clicked "
+                    f"({live_reads} live read(s), {refresh_scans} full refresh "
+                    f"scan(s), max live read {max_live_read_seconds:.3f}s, "
+                    f"max refresh {max_refresh_scan_seconds:.3f}s)"
                 )
                 return False
             sleep(min(SETTLE_POLL_SECONDS, remaining))
@@ -514,6 +582,12 @@ def execute_form_steps(
                 f"{time.monotonic() - script_started:.2f}s"
             )
             if failed:
+                user_stop_markers = (
+                    "stopped from the automation hotkey",
+                    "aborted (Ctrl+Alt+X)",
+                )
+                if any(marker in detail for marker in user_stop_markers):
+                    raise RunnerAborted(detail)
                 message = f"step {index} (run {step.script!r}): {detail}"
                 if step.optional:
                     warnings.append(f"{message}; skipped")
@@ -524,16 +598,18 @@ def execute_form_steps(
             executed += 1
             if detail:
                 output(f"    {detail}")
-            # Consecutive run steps are independent subprocesses. The next
-            # step's precondition checks the screen before it starts, so a full
-            # attach and UIA-tree scan here would duplicate that check.
+            # Persist completion before handing off. A following script has
+            # its own form-specific UIA checks, and its state checkpoint reads
+            # the required controls; avoid a duplicate full-tree scan here.
+            if on_step is not None:
+                on_step(index, step)
+            if defer_to_next_checkpoint(index):
+                continue
             if (
                 before_step is not None
                 and index < len(steps)
                 and isinstance(steps[index], ScriptStep)
             ):
-                if on_step is not None:
-                    on_step(index, step)
                 continue
             try:
                 inspection = screen_when_drawn(settle_seconds)
@@ -543,8 +619,6 @@ def execute_form_steps(
                     f"{step.script!r}: {exc}"
                 )
                 break
-            if on_step is not None:
-                on_step(index, step)
             continue
         elif isinstance(step, KeyStep):
             # A key press aims at nothing: it goes to whatever has focus, which
@@ -559,6 +633,8 @@ def execute_form_steps(
                 problems.append(f"step {index} (key {step.keys!r}): {exc}")
                 break
             output(f"  step {index}: key {step.keys!r}")
+            if on_step is not None:
+                on_step(index, step)
             if pause_after_click > 0:
                 sleep(pause_after_click)
             try:
@@ -569,8 +645,6 @@ def execute_form_steps(
                     f"pressing {step.keys!r}: {exc}"
                 )
                 break
-            if on_step is not None:
-                on_step(index, step)
             continue
         else:
             action = "fill"
@@ -584,8 +658,27 @@ def execute_form_steps(
             )
             break
 
+        is_click = action in ("click", "double_click")
+        checkpoint_ran = False
+        if is_click and before_step is not None:
+            # Check the screen before aiming. A checkpoint may have to wait for
+            # the dialog or form the previous step opened, and the window the
+            # executor still holds can be the one behind it. Waiting first also
+            # means a missing control is reported as "the screen is not the
+            # expected one" instead of a misleading "no match".
+            checkpoint_ran = True
+            try:
+                inspection = inspect_checkpoint(index, step)
+            except UIAError as exc:
+                problems.append(
+                    f"step {index}: could not re-read the window after the "
+                    f"checkpoint: {exc}"
+                )
+                break
+
         target, warning = target_when_drawn(
-            label, control_types, settle_seconds
+            label, control_types, settle_seconds,
+            (lambda: inspect_checkpoint(index, step)) if is_click and checkpoint_handoff else None,
         )
         if warning:
             warnings.append(f"step {index}: {warning}")
@@ -595,7 +688,7 @@ def execute_form_steps(
                 "window"
             )
             if step.optional:
-                if before_step is not None:
+                if not checkpoint_ran and before_step is not None:
                     before_step(index, step)
                 warnings.append(f"{message}; skipped")
                 output(f"  {message}; skipped")
@@ -603,12 +696,9 @@ def execute_form_steps(
             problems.append(message)
             break
 
-        # The caller is told which screen the step starts on *after* the target
-        # was found, because finding it can mean waiting for the form the
-        # previous step opened: told any earlier, it would record the screen the
-        # step has already left. Nothing has been clicked or typed yet either
-        # way, so this is still a precondition.
-        if before_step is not None:
+        # Fills read back through the inspection that resolved their target, so
+        # they keep the original order: find the field, then confirm the screen.
+        if not is_click and before_step is not None:
             before_step(index, step)
 
         if isinstance(step, ClickStep) and step.wait_for_progress is not None:
@@ -653,6 +743,8 @@ def execute_form_steps(
             # screen so an unexpected modal cannot make a Save click replayable.
             if on_step is not None:
                 on_step(index, step)
+            if defer_to_next_checkpoint(index):
+                continue
             try:
                 inspection = screen_when_drawn(settle_seconds)
             except UIAError as exc:

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from desktop.state import recognizer
 from desktop.state.learner import SnapshotSample, learn, load_snapshots, verify
 from desktop.state.recognizer import (
     POPUP,
@@ -208,6 +209,209 @@ def test_an_unfamiliar_window_on_top_is_a_popup() -> None:
     assert "FACT ERP.NG" in result.message()
 
 
+def _modal_detection_table() -> StateTable:
+    return StateTable(
+        process="FACTERPNG.exe",
+        states=[
+            StateSpec(
+                id="05_add",
+                match=MatchSpec(auto_id="40200", title_ends_with="Add"),
+            ),
+            StateSpec(
+                id="user_action",
+                match=MatchSpec(
+                    auto_id="frmMessageBox",
+                    require=[ControlNeed(auto_id="btnYes2")],
+                ),
+            ),
+            StateSpec(
+                id="message_box",
+                match=MatchSpec(auto_id="frmMessageBox"),
+            ),
+        ],
+    )
+
+
+def test_visible_modal_above_foreground_form_decides_the_state(monkeypatch) -> None:
+    form = replace(
+        window("Sale Order Add", "40200", z_order=1),
+        is_foreground=True,
+        handle=101,
+    )
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+    dialog_with_controls = replace(
+        dialog,
+        controls=(control(auto_id="btnYes2", control_type="Pane"),),
+    )
+    base = observation(dialog, form)
+
+    def fake_observe(process, *, scan_handles=(), state_table=None):
+        if 202 in scan_handles:
+            return Observation(process=process, windows=(dialog_with_controls, form))
+        return base
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(_modal_detection_table())
+
+    assert result.state_id == "user_action"
+    assert result.window is not None and result.window.handle == 202
+    assert "id='btnYes2'" in result.message()
+
+
+def test_generic_message_box_is_scanned_for_its_specific_state(monkeypatch) -> None:
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+    dialog_with_controls = replace(
+        dialog,
+        controls=(control(auto_id="btnYes2", control_type="Pane"),),
+    )
+    reads = {"controls": 0}
+
+    def fake_observe(process, *, scan_handles=(), state_table=None):
+        if 202 in scan_handles:
+            reads["controls"] += 1
+            return Observation(process=process, windows=(dialog_with_controls,))
+        return Observation(process=process, windows=(dialog,))
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(_modal_detection_table())
+
+    assert result.state_id == "user_action"
+    assert reads["controls"] == 1
+
+
+def test_an_unread_message_box_waits_for_its_specific_state() -> None:
+    """The generic fallback must not hide a specific state whose controls are
+    still unread: that is what made a visible Yes prompt look like a generic
+    ``message_box`` and fail a ``user_action`` checkpoint."""
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+
+    result = match(observation(dialog), _modal_detection_table())
+
+    assert result.state_id == UNKNOWN
+    assert result.pending is not None and result.pending.id == "user_action"
+
+
+def test_an_unreadable_message_box_still_reports_the_generic_state(
+    monkeypatch,
+) -> None:
+    """Timeout recovery needs a name even when UIA will not expose the buttons."""
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+
+    def fake_observe(process, *, scan_handles=(), state_table=None):
+        # The read never exposes controls, however many times it is tried.
+        return Observation(process=process, windows=(dialog,))
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(_modal_detection_table())
+
+    assert result.state_id == "message_box"
+    assert result.window is not None and result.window.handle == 202
+
+
+def test_a_visible_modal_is_read_before_the_form_behind_it(monkeypatch) -> None:
+    """The owner form is never scanned while a known modal is above it.
+
+    FACT keeps the Add form as the foreground HWND during a post-save dialog.
+    Reading that disabled 266-control form first is what made each post-save
+    checkpoint take ten seconds instead of a fraction of one.
+    """
+    table = StateTable(
+        process="FACTERPNG.exe",
+        states=[
+            StateSpec(
+                id="05_add",
+                match=MatchSpec(
+                    auto_id="40200",
+                    title_ends_with="Add",
+                    require=[ControlNeed(auto_id="cboGST")],
+                ),
+            ),
+            StateSpec(
+                id="user_action",
+                match=MatchSpec(
+                    auto_id="frmMessageBox",
+                    require=[ControlNeed(auto_id="btnYes2")],
+                ),
+            ),
+            StateSpec(id="message_box", match=MatchSpec(auto_id="frmMessageBox")),
+        ],
+    )
+    form = replace(
+        window("Sale Order Add", "40200", controls=None, z_order=1),
+        is_foreground=True,
+        handle=101,
+    )
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=0),
+        handle=202,
+    )
+    dialog_with_controls = replace(
+        dialog,
+        controls=(control(auto_id="btnYes2", control_type="Pane"),),
+    )
+    scanned: list[int] = []
+
+    def fake_observe(process, *, scan_handles=(), state_table=None):
+        scanned.extend(scan_handles)
+        if 202 in scan_handles:
+            return Observation(
+                process=process, windows=(dialog_with_controls, form)
+            )
+        return observation(dialog, form)
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(table)
+
+    assert result.state_id == "user_action"
+    assert result.window is not None and result.window.handle == 202
+    assert scanned == [202], "the blocked owner form must not be scanned"
+
+
+def test_modal_behind_foreground_form_does_not_override_it(monkeypatch) -> None:
+    form = replace(
+        window("Sale Order Add", "40200", z_order=1),
+        is_foreground=True,
+        handle=101,
+    )
+    dialog = replace(
+        window("Message Box", "frmMessageBox", controls=None, z_order=2),
+        handle=202,
+    )
+    dialog_with_controls = replace(
+        dialog,
+        controls=(control(auto_id="btnYes2", control_type="Pane"),),
+    )
+    base = observation(form, dialog)
+
+    def fake_observe(process, *, scan_handles=(), state_table=None):
+        if 202 in scan_handles:
+            return Observation(process=process, windows=(form, dialog_with_controls))
+        return base
+
+    monkeypatch.setattr(recognizer, "observe", fake_observe)
+
+    result = recognizer.detect(_modal_detection_table())
+
+    assert result.state_id == "05_add"
+    assert result.window is not None and result.window.handle == 101
+
+
 def test_main_menu_title_must_be_exact() -> None:
     spec = table().get("03_entry")
     assert spec.match.title_is == "FACT ERP.NG"
@@ -225,6 +429,34 @@ def test_a_window_without_controls_scans_as_a_known_state_when_identity_is_enoug
         table(),
     )
     assert result.state_id == "03_entry"
+
+
+def test_id_filter_includes_forbidden_controls_and_keeps_named_rules_on_full_scan() -> None:
+    target = window("Sale Order Add", "40200", controls=None)
+    states = table()
+    assert recognizer._state_control_ids(target, states) == frozenset(
+        {"cbogst", "peclass", "peowner", "hledadd", "btnpause"}
+    )
+    states.get("05_add").match.forbid.append(ControlNeed(name="Unavailable"))
+    assert recognizer._state_control_ids(target, states) is None
+
+
+def test_state_scan_only_wraps_controls_used_by_the_rules() -> None:
+    from types import SimpleNamespace
+
+    from desktop.uia.uia import _inspection_controls
+
+    elements = [SimpleNamespace(automation_id=id_) for id_ in (" cboGST ", "unrelated", "HledAdd")]
+    wrapped = []
+    root = SimpleNamespace(
+        element_info=SimpleNamespace(descendants=lambda: elements),
+        backend=SimpleNamespace(generic_wrapper_class=lambda info: wrapped.append(info) or info),
+    )
+    spec = SimpleNamespace(wrapper_object=lambda: root)
+    ids = frozenset({"cbogst", "hledadd"})
+    assert _inspection_controls(spec, ids, limit=800) == [elements[0], elements[2]]
+    assert wrapped == [elements[0], elements[2]]
+    assert _inspection_controls(spec, ids, limit=2) == elements
 
 
 # ------------------------------------------------------------------- the table --

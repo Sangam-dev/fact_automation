@@ -227,13 +227,58 @@ def refresh_baseline():
     BASELINE.update(h for h, *_ in _top_windows())
 
 
-def lookup_list_open():
+def lookup_list_open(windows=None):
     """True only for a NEW untitled list-sized window. The small cross button is too small to count."""
-    for h, t, c, w, ht in _top_windows():
+    for h, t, c, w, ht in (_top_windows() if windows is None else windows):
         m = re.match(r"WindowsForms10\.Window\.(\d+)", c)
         if h not in BASELINE and not t and m and m.group(1) != "8" and w >= 120 and ht >= 60:
             return True
     return False
+
+
+def controls_by_id(window, automation_id, control_type=None):
+    return _controls_by_ids(window, (automation_id,), control_type)
+
+
+def _controls_by_ids(window, automation_ids, control_type):
+    """Filter inside the UIA provider before wrapping the matching controls."""
+    from pywinauto.uia_defines import IUIA
+    from pywinauto.uia_element_info import UIAElementInfo
+    from comtypes import COMError
+
+    uia = IUIA()
+    try:
+        conditions = [
+            uia.iuia.CreatePropertyCondition(uia.UIA_dll.UIA_AutomationIdPropertyId, auto_id)
+            for auto_id in automation_ids
+        ]
+        condition = conditions[0]
+        for other in conditions[1:]:
+            condition = uia.iuia.CreateOrCondition(condition, other)
+        if control_type:
+            condition = uia.iuia.CreateAndCondition(
+                condition, uia.build_condition(control_type=control_type)
+            )
+        hits = window.element_info.element.FindAll(uia.tree_scope["descendants"], condition)
+        count = hits.Length
+        if count:
+            return [
+                window.backend.generic_wrapper_class(UIAElementInfo(hits.GetElement(i)))
+                for i in range(count)
+            ]
+    except (COMError, ValueError):
+        pass
+    # Keep the original lookup for providers that reject or miss a filtered query.
+    criteria = {"control_type": control_type} if control_type else {}
+    return [
+        control for control in window.descendants(**criteria)
+        if control.element_info.automation_id in automation_ids
+    ]
+
+
+def _edit_position(control):
+    rect = control.rectangle()
+    return round(rect.top / 12), rect.left
 
 
 class Form:
@@ -251,9 +296,9 @@ class Form:
 
     # --- reading / typing
     def edits(self, auto_id):
-        els = [e for e in self.win.descendants(control_type="Edit")
-               if (e.element_info.automation_id or "") == auto_id]
-        els.sort(key=lambda e: (round(e.rectangle().top / 12), e.rectangle().left))
+        els = controls_by_id(self.win, auto_id, "Edit")
+        if len(els) > 1:
+            els.sort(key=_edit_position)
         return els
 
     def edit(self, auto_id, index=0):
@@ -262,11 +307,48 @@ class Form:
             raise Stop(f"field {auto_id}[{index}] not found on the form")
         return els[index]
 
+    def verify_header(self, fields):
+        """Read the final header in one query after FACT commits all the edits."""
+        if not fields:
+            return
+        automation_ids = tuple(dict.fromkeys(
+            auto_id
+            for _, field_id, _, description_id, _ in fields
+            for auto_id in (field_id, description_id)
+            if auto_id
+        ))
+        by_id = {}
+        for control in _controls_by_ids(self.win, automation_ids, "Edit"):
+            by_id.setdefault(control.element_info.automation_id, []).append(control)
+        for matches in by_id.values():
+            if len(matches) > 1:
+                matches.sort(key=_edit_position)
+
+        for key, auto_id, index, desc, expected in fields:
+            obey_hotkeys(f"verifying header {key}")
+            matches = by_id.get(auto_id, ())
+            control = matches[index] if index < len(matches) else self.edit(auto_id, index)
+            actual = control.window_text()
+            if norm(actual) != norm(expected):
+                raise Stop(f"{key}: typed '{expected}' but the field shows '{actual}'")
+            if desc:
+                try:
+                    descriptions = by_id.get(desc)
+                    description = descriptions[0] if descriptions else self.edit(desc)
+                    if not norm(description.window_text()):
+                        print(f"  WARNING {key}: description is empty, check this field by eye")
+                except Stop:
+                    pass
+
     @staticmethod
     def type_text(text):
         agent_replace_text(text, "typing in the FACT form")
 
     def cell(self, col, row):
+        matches = self.win.descendants(control_type="DataItem", title=f"{col} row {row}")
+        if len(matches) == 1:
+            return matches[0]
+        # Older grid providers expose variants with extra or missing whitespace.
         rx = re.compile(rf"^{re.escape(col)}\s*row {row}$")
         for e in self.win.descendants(control_type="DataItem"):
             if rx.match((e.window_text() or "").strip()):
@@ -383,12 +465,7 @@ class Form:
 
 
 def dialog_control(window, automation_id, control_type=None):
-    matches = [
-        control
-        for control in window.descendants()
-        if (control.element_info.automation_id or "") == automation_id
-        and (control_type is None or control.element_info.control_type == control_type)
-    ]
+    matches = controls_by_id(window, automation_id, control_type)
     if len(matches) != 1:
         suffix = f" ({control_type})" if control_type else ""
         raise Stop(
@@ -423,7 +500,8 @@ def settle(what, quiet=None, minwait=None):
     end, quiet_since = start + LOOKUP_TIMEOUT, None
     while time.time() < end:
         obey_hotkeys(what)
-        if message_box_open():
+        windows = _top_windows()
+        if any(title == "Message Box" for _, title, *_ in windows):
             text = ""
             try:
                 mb = Desktop(backend="uia").window(title="Message Box")
@@ -437,7 +515,7 @@ def settle(what, quiet=None, minwait=None):
                 pass
             text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", text)).strip()
             raise Stop(f"FACT refused {what}: {text or '(Message Box, text not readable)'}")
-        if lookup_list_open():
+        if lookup_list_open(windows):
             quiet_since = None
         else:
             quiet_since = quiet_since or time.time()
@@ -583,30 +661,33 @@ def keyed(f, i, col, key, value):
 
 
 def next_row(f, row, tabs):
-    """Walk remaining columns to the next row using tagged Tab input."""
+    """Walk remaining columns and return the new row's product cell."""
 
     def row_ready(wait):
-        end = time.time() + wait
-        while time.time() < end:
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
             obey_hotkeys(f"moving to row {row + 1}")
             if message_box_open():
                 settle(f"moving to row {row + 1}")      # reads + closes it, raises Stop with FACT's text
-            if f.cell("Product Code", row) is not None:
-                return True
+            cell = f.cell("Product Code", row)
+            if cell is not None:
+                return cell
             time.sleep(0.2)
-        return False
+        return None
 
     for _ in range(tabs):
         agent_press("Tab", f"moving to row {row + 1}")
         time.sleep(0.03)
-    if row_ready(6):
+    cell = row_ready(6)
+    if cell is not None:
         time.sleep(0.2)
-        return
+        return cell
     for _ in range(8):                                   # fallback: slower, one Tab at a time
         agent_press("Tab", f"moving to row {row + 1}")
-        if row_ready(1.5):
+        cell = row_ready(1.5)
+        if cell is not None:
             time.sleep(0.2)
-            return
+            return cell
     raise Stop(f"row {row + 1} did not appear")
 
 
@@ -615,12 +696,16 @@ def fill(order):
     header, lines, errs = check(order)
     if errs:
         raise Stop("The JSON has problems:\n - " + "\n - ".join(errs))
+    started = time.monotonic()
     f = Form()
     f.win.set_focus()
+    print(f"  form attach and focus: {time.monotonic() - started:.2f}s")
 
+    entered_header = []
     for key, auto_id, idx, desc in HEADER:
         if key not in header or str(header[key]).strip() == "":
             continue                                    # no value in JSON: leave the field alone
+        started = time.monotonic()
         val = str(header[key])
         e = f.edit(auto_id, idx)
         if not e.is_enabled():
@@ -632,27 +717,30 @@ def fill(order):
         f.type_text(val)
         agent_press("Tab", f"committing {key}")
         settle(key)
-        got = f.edit(auto_id, idx).window_text()
-        if norm(got) != norm(val):
-            raise Stop(f"{key}: typed '{val}' but the field shows '{got}'")
-        try:
-            if desc and not norm(f.edit(desc).window_text()):
-                print(f"  WARNING {key}: description is empty, check this field by eye")
-        except Stop:
-            pass
+        entered_header.append((key, auto_id, idx, desc, val))
+        print(f"  header {key} entered and settled in {time.monotonic() - started:.2f}s")
 
+    next_product_cell = None
     for i, ln in enumerate(lines):
-        end = time.time() + 20
-        while f.cell("Product Code", i) is None:        # FACT adds the next empty row by itself
-            if time.time() > end:
+        started = time.monotonic()
+        end = started + 20
+        c = next_product_cell
+        if c is not None:
+            try:
+                if not re.fullmatch(rf"Product Code\s*row {i}", c.window_text().strip()):
+                    c = None
+            except Exception:
+                c = None
+        if c is None:
+            c = f.cell("Product Code", i)
+        while c is None:                                # FACT adds the next empty row by itself
+            if time.monotonic() > end:
                 raise Stop(f"grid row {i + 1} did not appear")
             time.sleep(0.5)
+            c = f.cell("Product Code", i)
         print(f"  line {i + 1}: {ln['product_code']} x {ln['quantity']}" + (f" @ {ln['rate']}" if "rate" in ln else ""))
         # 1) product code: click the cell (always visible, grid is scrolled left on a new row), type, Tab
         code = str(ln["product_code"])
-        c = f.cell("Product Code", i)
-        if c is None:
-            raise Stop(f"line {i + 1}: Product Code cell not found")
         refresh_baseline()
         agent_click(c, f.win, f"focusing Product Code row {i}")
         time.sleep(0.15)
@@ -664,22 +752,31 @@ def fill(order):
             raise Stop(f"line {i + 1}: typed product_code '{code}' but the grid shows '{got}'")
         if not norm(f.cell_value("Product Description", i)):
             raise Stop(f"line {i + 1}: product '{code}' was not recognised (no description)")
+        print(f"  line {i + 1}: product entered and read back in {time.monotonic() - started:.2f}s")
         # Tab from Description opens the quantity/UOM popup. Confirming it
         # closes the popup and leaves focus directly on Rate.
+        started = time.monotonic()
         agent_press("Tab", f"opening quantity window for line {i + 1}")
         fill_quantity_dialog(f, i, ln)
+        print(f"  line {i + 1}: quantity dialog and UOM check took {time.monotonic() - started:.2f}s")
 
         has_rate = "rate" in ln and str(ln["rate"]).strip() != ""
         if has_rate:
+            started = time.monotonic()
             keyed(f, i, "Rate", "rate", ln["rate"])
+            print(f"  line {i + 1}: rate entry and read-back took {time.monotonic() - started:.2f}s")
         if i < len(lines) - 1:
-            if has_rate:
-                next_row(f, i + 1, 7)
-            else:
+            started = time.monotonic()
+            if not has_rate:
                 # Preserve the old navigation starting point: after the modal,
                 # focus is on the blank Rate cell instead of after Quantity.
                 agent_press("Tab", f"skipping empty Rate on line {i + 1}")
-                next_row(f, i + 1, 9)
+            next_product_cell = next_row(f, i + 1, 7 if has_rate else 9)
+            print(f"  line {i + 2}: grid row ready in {time.monotonic() - started:.2f}s")
+    if entered_header:
+        started = time.monotonic()
+        f.verify_header(entered_header)
+        print(f"  header: {len(entered_header)} field(s) read back in {time.monotonic() - started:.2f}s")
     print(f"DONE: {len(lines)} line(s) filled and checked. Review the form, then Save by hand.")
 
 

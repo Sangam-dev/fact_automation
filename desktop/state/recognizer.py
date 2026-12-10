@@ -21,7 +21,7 @@ and it answers without touching Windows. Only :func:`observe` and
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable, Sequence
 
 from desktop.state.states import ControlNeed, StateSpec, StateTable
@@ -45,6 +45,13 @@ UNKNOWN = "UNKNOWN"
 LOADING = "LOADING"
 
 GENERIC_STATES = frozenset({CLOSED, STARTING, POPUP, UNKNOWN, LOADING})
+
+# FACT sometimes leaves its owner form as the foreground HWND while a modal
+# dialog is visibly above it. These states must be resolved from the visible
+# window stack rather than masked by the owner's foreground status.
+MODAL_STATE_IDS = frozenset(
+    {"confirm_save", "user_action", "saved_message", "message_box", "print_window"}
+)
 
 
 class AppState:
@@ -185,6 +192,7 @@ class StateMatch:
     stack: tuple[str, ...] = ()
     pending: StateSpec | None = None
     detail: str = ""
+    read_timed_out: bool = False
 
     @property
     def known(self) -> bool:
@@ -300,6 +308,7 @@ def _controls_match(spec: StateSpec, window: WindowView) -> tuple[bool, bool, li
 
 def _decide(window: WindowView, table: StateTable) -> _Decision:
     pending: StateSpec | None = None
+    fallback: tuple[StateSpec, list[str]] | None = None
     for spec in table.states:
         if not _identity_matches(spec, window):
             continue
@@ -308,11 +317,29 @@ def _decide(window: WindowView, table: StateTable) -> _Decision:
             pending = pending or spec
             continue
         if ok:
+            # A state proved by its controls is more specific than one that
+            # matches the window identity alone (``message_box`` is the generic
+            # fallback for ``frmMessageBox``). Hold the generic answer until
+            # every specific state has had its say: while the control list is
+            # still unread, the generic state would otherwise mask the specific
+            # one and a checkpoint would fail on a dialog that is visibly there.
+            if not spec.match.needs_controls:
+                if fallback is None:
+                    fallback = (spec, evidence)
+                continue
             return _Decision(
                 state=spec,
                 evidence=(*_identity_evidence(spec, window), *evidence),
             )
-    return _Decision(pending=pending)
+    if pending is not None:
+        return _Decision(pending=pending)
+    if fallback is not None:
+        spec, evidence = fallback
+        return _Decision(
+            state=spec,
+            evidence=(*_identity_evidence(spec, window), *evidence),
+        )
+    return _Decision()
 
 
 def _quick_state_id(window: WindowView, table: StateTable) -> str:
@@ -397,13 +424,28 @@ def _window_auto_id(handle: int) -> str:
         return ""
 
 
-def _scan_controls(handle: int) -> tuple[ControlView, ...] | None:
+def _state_control_ids(window: WindowView, table: StateTable) -> frozenset[str] | None:
+    needs = [
+        need
+        for spec in table.states if _identity_matches(spec, window)
+        for need in (*spec.match.require, *spec.match.forbid)
+    ]
+    if not needs or any(need.name or not (need.auto_id or "").strip() for need in needs):
+        return None
+    return frozenset((need.auto_id or "").strip().casefold() for need in needs)
+
+
+def _scan_controls(
+    handle: int, control_ids: frozenset[str] | None = None
+) -> tuple[ControlView, ...] | None:
     """Read one window's control list through the automation-facing scanner."""
     from desktop.uia.uia import inspect_window
     from desktop.windows.window import get_window
 
     try:
-        inspection = inspect_window(get_window(handle), max_elements=800)
+        inspection = inspect_window(
+            get_window(handle), max_elements=800, state_check=True, state_control_ids=control_ids
+        )
     except Exception:
         return None
     return tuple(
@@ -421,6 +463,7 @@ def observe(
     process: str,
     *,
     scan_handles: Iterable[int] = (),
+    state_table: StateTable | None = None,
 ) -> Observation:
     """Read the target process's visible windows from the live desktop.
 
@@ -444,17 +487,18 @@ def observe(
             # the state; reading it costs a UIA round trip each time.
             break
         handle = int(info.handle)
-        windows.append(
-            WindowView(
-                title=info.title,
-                class_name=info.class_name,
-                auto_id=_window_auto_id(handle),
-                z_order=z_order,
-                is_foreground=False,
-                controls=_scan_controls(handle) if handle in wanted else None,
-                handle=handle,
-            )
+        window = WindowView(
+            title=info.title,
+            class_name=info.class_name,
+            auto_id=_window_auto_id(handle),
+            z_order=z_order,
+            is_foreground=False,
+            handle=handle,
         )
+        if handle in wanted:
+            control_ids = _state_control_ids(window, state_table) if state_table else None
+            window = replace(window, controls=_scan_controls(handle, control_ids))
+        windows.append(window)
     foreground = 0
     try:
         import win32gui
@@ -478,6 +522,51 @@ def observe(
     return Observation(process=process, windows=tuple(windows))
 
 
+def _modal_candidates(
+    observation: Observation, table: StateTable
+) -> list[WindowView]:
+    """Known modal windows that sit above the window deciding the screen.
+
+    FACT can leave its owner form as the foreground HWND while a modal dialog
+    is visibly above it. Only windows *above* the foreground are considered, so
+    a pinned sibling form still follows the foreground-first rule and a stale
+    dialog behind the form cannot take over.
+    """
+    foreground = next(
+        (window for window in observation.windows if window.is_foreground),
+        None,
+    )
+    reference = foreground or min(
+        observation.windows, key=lambda window: window.z_order
+    )
+    modal_specs = [spec for spec in table.states if spec.id in MODAL_STATE_IDS]
+    return sorted(
+        (
+            window
+            for window in observation.windows
+            if window.handle != reference.handle
+            and window.z_order < reference.z_order
+            and any(_identity_matches(spec, window) for spec in modal_specs)
+        ),
+        key=lambda window: window.z_order,
+    )
+
+
+def _generic_when_unread(
+    window: WindowView, table: StateTable, process: str
+) -> StateMatch | None:
+    """The identity-only answer for a dialog whose controls could not be read.
+
+    ``match`` reports *pending* while controls have not been read, which is
+    right before a read happens. After a read has failed, a known generic state
+    such as ``message_box`` is a better answer than an unnamed screen: timeout
+    recovery and checkpoint retries both understand it.
+    """
+    unread = replace(window, controls=())
+    generic = match(Observation(process=process, windows=(unread,)), table)
+    return generic if generic.known else None
+
+
 def detect(
     table: StateTable | None = None,
     *,
@@ -493,12 +582,67 @@ def detect(
     if not observation.windows:
         return StateMatch(state_id=CLOSED, detail=f"{process} is not running")
 
+    def modal_match(seen: Observation) -> StateMatch | None:
+        """Read only the known modal candidates above the deciding window.
+
+        Deciding the owner form first would read every control of a form the
+        modal has disabled - seconds of UIA work - and only afterwards look at
+        the dialog that is actually on screen. Scanning the candidate first is
+        both faster and safer when the dialog is the screen the user sees.
+        """
+        for candidate in _modal_candidates(seen, table):
+            if output is not None:
+                output(f"  reading controls of {candidate.title!r}")
+            scanned = observe(process, scan_handles=[candidate.handle])
+            live_candidate = next(
+                (
+                    window
+                    for window in scanned.windows
+                    if window.handle == candidate.handle
+                ),
+                None,
+            )
+            if live_candidate is None:
+                continue
+            candidate_result = match(
+                Observation(process=process, windows=(live_candidate,)), table
+            )
+            if candidate_result.state_id in MODAL_STATE_IDS:
+                return candidate_result
+            if candidate_result.needs_controls:
+                # The dialog is present and identified, but this read did not
+                # expose its controls. Prefer a known identity-only state
+                # (``message_box``) over the disabled owner form behind it; the
+                # caller's checkpoint will ask again for the specific one.
+                generic = _generic_when_unread(live_candidate, table, process)
+                return generic or candidate_result
+        return None
+
+    found = modal_match(observation)
+    if found is not None:
+        return found
+
     result = match(observation, table)
-    if result.pending is not None and result.window is not None and result.window.handle:
+    if (
+        (result.pending is not None or result.state_id == "message_box")
+        and result.window is not None
+        and result.window.handle
+    ):
         if output is not None:
             output(f"  reading controls of {result.window.title!r}")
-        observation = observe(process, scan_handles=[result.window.handle])
+        observation = observe(process, scan_handles=[result.window.handle], state_table=table)
         result = match(observation, table)
+        # Re-enumerating may have made a modal's automation id readable when
+        # the first pass could not, so look once more before answering.
+        if result.state_id not in MODAL_STATE_IDS:
+            found = modal_match(observation)
+            if found is not None:
+                return found
+        if result.needs_controls and result.window is not None:
+            generic = _generic_when_unread(result.window, table, process)
+            if generic is not None:
+                result = generic
+
     return result
 
 

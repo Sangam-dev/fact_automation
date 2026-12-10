@@ -36,6 +36,10 @@ class StatusOverlay:
         self._stop = threading.Event()
         self._root = None
         self._label = None
+        #: The last text/colour actually painted. Repainting identical values
+        #: ten times a second makes the status pill shimmer; only a real change
+        #: is worth a configure call.
+        self._last_render: tuple[str, str] | None = None
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -96,6 +100,9 @@ class StatusOverlay:
             )
             label.pack(fill="both", expand=True)
             self._label = label
+            # A restarted overlay has a brand-new, blank label; do not let the
+            # previous run's cached text suppress its first paint.
+            self._last_render = None
 
             screen_width = root.winfo_screenwidth()
             root.geometry(f"400x40+{max(0, screen_width - 420)}+12")
@@ -158,8 +165,12 @@ class StatusOverlay:
             color = "#333333"
             text = "AGENT IDLE"
 
-        if self._label is not None:
-            self._label.configure(text=text, bg=color)
+        render = (text, color)
+        if render != self._last_render:
+            if self._label is not None:
+                self._label.configure(text=text, bg=color)
+            if self._root is not None:
+                self._root.configure(bg=color)
+            self._last_render = render
         if self._root is not None:
-            self._root.configure(bg=color)
             self._root.after(100, self._poll)

@@ -51,7 +51,12 @@ def plan(**overrides: Any) -> Automation:
                 "checkpoint": {"state": "05_add", "resume": "replay"},
             },
         ],
-        "save": {"button": "Save", "verifier": "row", "footprint": ["customer"]},
+        "save": {
+            "mode": "after_steps",
+            "button": "Save",
+            "verifier": "row",
+            "footprint": ["customer"],
+        },
     }
     data.update(overrides)
     return Automation.model_validate(data)

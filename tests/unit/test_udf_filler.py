@@ -5,8 +5,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from execution.scripts import udf_filler
+from execution.scripts import form_filler_1, udf_filler
 from execution.scripts.udf_filler import Stop, load_udf_values, read_udf_values
+
+
+@pytest.fixture(autouse=True)
+def _no_live_safety_state(monkeypatch, tmp_path):
+    """Never read the real run's pause/stop file from a unit test.
+
+    ``obey_hotkeys`` lives in ``form_filler_1`` and reads
+    ``data/state/safety.json``. A run that ended with "stopped" would make every
+    test that waits for a control fail, so point it at an empty temp file.
+    """
+    monkeypatch.setattr(form_filler_1, "SAFETY_STATE", tmp_path / "safety.json")
 
 
 def _payload(*, lines=None):
