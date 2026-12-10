@@ -70,6 +70,14 @@ def test_a_corrupt_lock_file_is_replaced(tmp_path: Path) -> None:
     lock.release()
 
 
+def test_an_incomplete_owner_file_cannot_be_taken_from_a_live_holder(tmp_path: Path) -> None:
+    owner = RunLock(tmp_path / "run.lock")
+    with owner:
+        owner.path.write_text("", encoding="utf-8")
+        with pytest.raises(RunLockError, match="another run is already active"):
+            RunLock(owner.path).acquire()
+
+
 def test_a_stray_release_leaves_another_run_in_place(tmp_path: Path) -> None:
     path = tmp_path / "run.lock"
     path.write_text(json.dumps({"pid": 424_242}), encoding="utf-8")

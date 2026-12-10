@@ -23,11 +23,12 @@ from execution.scripts.form_filler_1 import (
     control_value,
     controls_by_id,
     dialog_control,
+    find_sale_order as _find_sale_order,
+    focus_sale_order as _focus_sale_order,
     obey_hotkeys,
     settle,
 )
 
-SALE_ORDER_TITLE = "Sale Order - Add"
 REMARKS_TITLE = "Remarks, Internal Notes"
 REMARKS_DIALOG_ID = "frmOthDetail"
 REMARKS_BUTTON_ID = "btnREMARKS"
@@ -71,24 +72,6 @@ def _normalise_text(value: Any) -> str:
     return str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def _find_sale_order(desktop):
-    candidates = []
-    for window in desktop.windows():
-        try:
-            title = (window.window_text() or "").strip()
-            if not title.endswith(SALE_ORDER_TITLE) or not window.is_visible():
-                continue
-            candidates.append(window)
-        except Exception:
-            continue
-
-    if len(candidates) != 1:
-        raise Stop(
-            f"expected one visible Sale Order Add form, found {len(candidates)}"
-        )
-    return candidates[0]
-
-
 def _find_dialog(desktop, process_id: int):
     deadline = time.monotonic() + DIALOG_TIMEOUT_SECONDS
     last_candidate = "none"
@@ -130,25 +113,6 @@ def _find_dialog(desktop, process_id: int):
     )
 
 
-def _focus_sale_order(desktop, form):
-    from desktop.windows.window import focus_window, get_window
-
-    handle = int(form.handle)
-    try:
-        if not focus_window(get_window(handle)):
-            raise Stop("could not bring the Sale Order Add form to the foreground")
-        time.sleep(0.2)
-        form = desktop.window(handle=handle).wrapper_object()
-    except Stop:
-        raise
-    except Exception as exc:
-        raise Stop(f"could not focus the Sale Order Add form: {exc}") from exc
-
-    if not form.is_visible() or not form.is_enabled():
-        raise Stop("the Sale Order Add form is not active after focusing it")
-    return form
-
-
 def _click_remarks_button(form) -> None:
     matches = controls_by_id(form, REMARKS_BUTTON_ID)
     if len(matches) != 1:
@@ -166,8 +130,6 @@ def fill_remarks(remarks: str) -> None:
 
     desktop = Desktop(backend="uia")
     form = _find_sale_order(desktop)
-    if not form.is_enabled():
-        raise Stop("the Sale Order Add form is disabled; another dialog may be open")
     form = _focus_sale_order(desktop, form)
     process_id = int(form.element_info.process_id)
 

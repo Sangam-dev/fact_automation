@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from typing import Generator
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -14,12 +15,15 @@ from desktop.screenshots.capture import Capture, CaptureError, capture_window
 from desktop.windows.window import WindowNotFoundError, find_window
 from desktop.types import Rect, WindowInfo
 
+REPO_DIR = Path(__file__).resolve().parents[2]
+
 
 @pytest.fixture(scope="module")
 def fixture_window() -> Generator[WindowInfo, None, None]:
     """Launch the test form fixture for live capture testing."""
     proc = subprocess.Popen(
         [sys.executable, "scripts/test_form.py"],
+        cwd=str(REPO_DIR),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )

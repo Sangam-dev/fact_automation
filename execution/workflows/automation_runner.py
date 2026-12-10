@@ -85,7 +85,7 @@ from execution.actions.engine import (
     execute_form_steps,
 )
 from execution.verification.controls import resolve_page_target
-from execution.actions.models import ClickStep, DoubleClickStep, FormStep
+from execution.actions.models import ClickStep, DoubleClickStep, FormStep, ScriptStep
 from execution.verification.confirmation import SaveConfirmer
 from execution.workflows.runner import (
     COMPLETED,
@@ -898,7 +898,7 @@ def run_automation(
 
     def _checkpoint(
         offset: int, where: str = ""
-    ) -> Callable[[int, FormStep], bool | UIAInspection]:
+    ) -> Callable[[int, FormStep], bool | UIAInspection | WindowInfo]:
         """Hold a step until the screen it belongs on is actually showing.
 
         A checkpoint is a precondition, not a promise: clicking "Add" is
@@ -912,7 +912,7 @@ def run_automation(
         coordinates.
         """
 
-        def checkpoint_before(position: int, step: FormStep) -> bool | UIAInspection:
+        def checkpoint_before(position: int, step: FormStep) -> bool | UIAInspection | WindowInfo:
             record = steps[offset + position - 1]
             expected = record.checkpoint.state
             spot = f"{where}, step {position}" if where else f"step {offset + position}"
@@ -942,6 +942,11 @@ def run_automation(
                 f"  checkpoint {expected}: ok ({spot}, "
                 f"{checkpoint_elapsed:.2f}s)"
             )
+            if isinstance(step, ScriptStep) and execute is execute_form_steps:
+                try:
+                    return window_for(match)
+                except FactError as exc:
+                    raise CheckpointError(f"{spot}: {exc}") from exc
             if checkpoint_handoff and isinstance(step, (ClickStep, DoubleClickStep)):
                 started = time.monotonic()
                 try:

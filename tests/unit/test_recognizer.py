@@ -32,26 +32,26 @@ from desktop.state.states import (
     MatchSpec,
     StateSpec,
     StateTable,
+    load_state_table,
 )
 
 SNAPSHOT_ROOT = Path(__file__).resolve().parents[2] / "scripts" / "snapshots"
 FORM_CLASS = "WindowsForms10.Window.8.app.0.141b42a_r6_ad1"
 SALE_ORDER_ID = "40200"
 
-pytestmark = pytest.mark.skipif(
-    not (SNAPSHOT_ROOT / "05_add_101539").exists(),
-    reason="captured snapshots are not present",
-)
+HAS_CAPTURES = (SNAPSHOT_ROOT / "05_add_101539").exists()
 
 
 @lru_cache(maxsize=1)
 def samples() -> tuple[SnapshotSample, ...]:
+    if not HAS_CAPTURES:
+        pytest.skip("private FACT captures are not present")
     return tuple(load_snapshots(SNAPSHOT_ROOT))
 
 
 @lru_cache(maxsize=1)
 def table() -> StateTable:
-    return learn(list(samples()), "FACTERPNG.exe")
+    return learn(list(samples()), "FACTERPNG.exe") if HAS_CAPTURES else load_state_table()
 
 
 def sample(state_id: str) -> SnapshotSample:

@@ -18,7 +18,6 @@ fact_automation/
 ├── ai/
 │   ├── providers/           # Gemini client, retries, cost guards, AI call log
 │   ├── planners/            # grounding and one-instruction -> step plan
-│   ├── validators/          # pre/post-save AI response validation
 │   └── prompts/             # prompt rendering and candidate formatting
 ├── wizard/
 │   ├── wizard.py            # window -> fields -> sample record -> steps -> config
@@ -65,7 +64,7 @@ Modules are grouped into top-level packages (`api`, `ai`, `wizard`, `desktop`,
 ```bash
 python -m venv myvenv
 myvenv/Scripts/python.exe -m pip install -r requirements.txt
-myvenv/Scripts/python.exe -m pip install pytest
+myvenv/Scripts/python.exe -m pip install pytest httpx
 # Set GEMINI_API_KEY in the environment or in a local .env file.
 ```
 

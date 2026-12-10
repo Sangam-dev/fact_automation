@@ -1,10 +1,9 @@
 """
-fill_form.py - fills the OPEN "Sale Order - Add" form in FACT from a JSON file. Any number of lines.
+Fill the open "Sale Order - Add" form in FACT from a JSON file.
 Nothing else: no login, no navigation, no Save. You open the Add form, run this, then check and save by hand.
 
-    pip install pywinauto
-    python fill_form.py sales_order.json            # fill
-    python fill_form.py sales_order.json --check    # only validate the file
+    python execution/scripts/form_filler_1.py sales_order.json
+    python execution/scripts/form_filler_1.py sales_order.json --check
 
 Ctrl+Alt+X aborts at any time.  Do not touch mouse/keyboard while it runs.
 It stops at the first problem (unknown code, Message Box, value that did not stick) and tells you which one.
@@ -12,6 +11,8 @@ It stops at the first problem (unknown code, Message Box, value that did not sti
 import ctypes
 import ctypes.wintypes as wt
 import json
+import math
+import os
 import re
 import sys
 import threading
@@ -110,7 +111,8 @@ def norm(s):
 
 def num(s):
     try:
-        return float(str(s).replace(",", "").strip())
+        value = float(str(s).replace(",", "").strip())
+        return value if math.isfinite(value) else None
     except ValueError:
         return None
 
@@ -214,6 +216,69 @@ def _window_process_id(hwnd):
     return int(process_id.value)
 
 
+def find_sale_order(desktop):
+    """Attach to the checkpoint window, or find one unambiguous standalone target."""
+    from desktop.windows.window import process_path
+
+    specified = os.environ.get("FACT_SCRIPT_WINDOW_HANDLE")
+    try:
+        expected = int(specified) if specified is not None else None
+    except ValueError as exc:
+        raise Stop("the runner supplied an invalid Sale Order window handle") from exc
+    title_suffix = "Sale Order - Add"
+    matches = []
+    for hwnd, title, *_ in _top_windows():
+        if (expected is not None and hwnd != expected) or not title.strip().endswith(title_suffix):
+            continue
+        pid = _window_process_id(hwnd)
+        if os.path.basename(process_path(pid)).casefold() == "facterpng.exe":
+            matches.append((hwnd, pid))
+    if len(matches) != 1:
+        if expected is not None:
+            raise Stop("the verified FACT Sale Order Add window is no longer available")
+        raise Stop(f"expected one visible FACT Sale Order Add form, found {len(matches)}")
+    hwnd, pid = matches[0]
+    try:
+        window = desktop.window(handle=hwnd).wrapper_object()
+        if (
+            int(window.element_info.process_id) == pid
+            and window.is_visible()
+            and window.window_text().strip().endswith(title_suffix)
+        ):
+            return window
+    except Exception as exc:
+        raise Stop(f"could not attach to the FACT Sale Order Add window: {exc}") from exc
+    raise Stop("the FACT Sale Order Add window changed during attachment")
+
+
+def focus_sale_order(desktop, form):
+    from desktop.windows.window import focus_window, get_window
+
+    if not form.is_enabled():
+        raise Stop("the Sale Order Add form is disabled; another dialog may be open")
+    handle = int(form.handle)
+    pid = int(form.element_info.process_id)
+    try:
+        live = get_window(handle)
+        if live.process_name.casefold() != "facterpng.exe" or _window_process_id(handle) != pid:
+            raise Stop("the verified FACT window changed before it could be focused")
+        if not focus_window(live):
+            raise Stop("could not bring the Sale Order Add form to the foreground")
+        time.sleep(0.2)
+        focused = desktop.window(handle=handle).wrapper_object()
+        if (
+            int(focused.element_info.process_id) != pid
+            or not focused.is_visible()
+            or not focused.is_enabled()
+        ):
+            raise Stop("the Sale Order Add form is not active after focusing it")
+    except Stop:
+        raise
+    except Exception as exc:
+        raise Stop(f"could not focus the Sale Order Add form: {exc}") from exc
+    return focused
+
+
 def message_box_open():
     return any(t == "Message Box" for _, t, _, _, _ in _top_windows())
 
@@ -288,11 +353,7 @@ class Form:
         self.find_window()
 
     def find_window(self):
-        for w in self.desk.windows():
-            if re.fullmatch(r".*Sale Order - Add", w.window_text().strip()):
-                self.win = w
-                return
-        raise Stop("Open the Sale Order 'Add' form first (title must end with 'Sale Order - Add').")
+        self.win = focus_sale_order(self.desk, find_sale_order(self.desk))
 
     # --- reading / typing
     def edits(self, auto_id):
@@ -496,9 +557,9 @@ def settle(what, quiet=None, minwait=None):
     from pywinauto import Desktop
     quiet = SETTLE if quiet is None else quiet
     minwait = MIN_WAIT if minwait is None else minwait
-    start = time.time()
+    start = time.monotonic()
     end, quiet_since = start + LOOKUP_TIMEOUT, None
-    while time.time() < end:
+    while time.monotonic() < end:
         obey_hotkeys(what)
         windows = _top_windows()
         if any(title == "Message Box" for _, title, *_ in windows):
@@ -518,8 +579,10 @@ def settle(what, quiet=None, minwait=None):
         if lookup_list_open(windows):
             quiet_since = None
         else:
-            quiet_since = quiet_since or time.time()
-            if time.time() - quiet_since >= quiet and time.time() - start >= minwait:
+            now = time.monotonic()
+            if quiet_since is None:
+                quiet_since = now
+            if now - quiet_since >= quiet and now - start >= minwait:
                 return
         time.sleep(0.15)
     if lookup_list_open():
@@ -698,7 +761,6 @@ def fill(order):
         raise Stop("The JSON has problems:\n - " + "\n - ".join(errs))
     started = time.monotonic()
     f = Form()
-    f.win.set_focus()
     print(f"  form attach and focus: {time.monotonic() - started:.2f}s")
 
     entered_header = []

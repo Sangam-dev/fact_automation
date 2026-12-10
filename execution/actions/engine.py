@@ -13,9 +13,11 @@ value}``); this module never reads a workbook, a row, or a database.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -248,43 +250,68 @@ def run_script(
     timeout_seconds: float,
     cwd: str | Path | None = None,
     output: Callable[[str], None] = print,
+    controller: SafetyController | None = None,
+    target_handle: int | None = None,
 ) -> tuple[bool, str]:
-    """Run one script step: ``(failed, detail)``, never raising on its failure.
-
-    A plan that cannot see why a script refused to work is a plan somebody
-    debugs by hand, so the script's own last lines come back as the detail and
-    every line it printed goes to ``output`` - the run log is where a failure is
-    read afterwards, and there the beginning matters as much as the end.
-    """
+    """Supervise a script until it exits, the operator stops, or time runs out."""
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env.pop("FACT_SCRIPT_WINDOW_HANDLE", None)
+    if target_handle:
+        env["FACT_SCRIPT_WINDOW_HANDLE"] = str(target_handle)
     try:
-        done = subprocess.run(
-            list(command),
-            cwd=str(cwd if cwd is not None else project_root()),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-        )
-    except subprocess.TimeoutExpired:
-        return True, (
-            f"it was still running after {timeout_seconds:g}s and was stopped"
-        )
+        with tempfile.TemporaryFile() as transcript:
+            process = subprocess.Popen(
+                list(command),
+                cwd=str(cwd if cwd is not None else project_root()),
+                stdout=transcript,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
+            deadline = time.monotonic() + timeout_seconds
+            timeout = False
+            output_size = 0
+            try:
+                while process.poll() is None:
+                    if controller is not None:
+                        size = os.fstat(transcript.fileno()).st_size
+                        if not controller.poll_child(progressed=size != output_size):
+                            raise RunnerAborted("stopped while waiting for the filler script")
+                        output_size = size
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timeout = True
+                        break
+                    try:
+                        process.wait(timeout=min(0.25, remaining))
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired as exc:
+                        raise RunnerAborted("the filler script could not be stopped") from exc
+                transcript.seek(0)
+                lines = []
+                for raw in transcript:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if line:
+                        output(f"  | {line}")
+                        lines.append(line)
+                        if len(lines) > SCRIPT_OUTPUT_TAIL:
+                            lines.pop(0)
     except OSError as exc:
-        return True, f"it could not be started: {exc}"
+        return True, f"it could not be run: {exc}"
 
-    lines = [
-        line.strip()
-        for line in f"{done.stdout or ''}\n{done.stderr or ''}".splitlines()
-        if line.strip()
-    ]
-    for line in lines:
-        output(f"  | {line}")
-    tail = " | ".join(lines[-SCRIPT_OUTPUT_TAIL:])
-    if done.returncode != 0:
-        return True, f"it exited with code {done.returncode}" + (
+    tail = " | ".join(lines)
+    if timeout:
+        return True, f"it was still running after {timeout_seconds:g}s and was stopped" + (
             f": {tail}" if tail else ""
         )
+    if process.returncode != 0:
+        return True, f"it exited with code {process.returncode}" + (f": {tail}" if tail else "")
     return False, tail
 
 
@@ -306,7 +333,7 @@ def execute_form_steps(
     values_file: str | Path | None = None,
     job_id: str = "",
     script_cwd: str | Path | None = None,
-    before_step: Callable[[int, FormStep], bool | UIAInspection] | None = None,
+    before_step: Callable[[int, FormStep], bool | UIAInspection | WindowInfo] | None = None,
     on_step: Callable[[int, FormStep], None] | None = None,
     reacquire: Callable[[], tuple[WindowInfo, UIAInspection]] | None = None,
     checkpoint_handoff: bool = False,
@@ -553,8 +580,7 @@ def execute_form_steps(
             # A script is a leaf: it types into the form itself, so the screen
             # it belongs on is checked first, exactly like a fill's. When it
             # returns, the screen belongs to whatever it left behind.
-            if before_step is not None:
-                before_step(index, step)
+            target = before_step(index, step) if before_step is not None else None
             _require_running(
                 controller, f"stopped before step {index} (script)"
             )
@@ -576,6 +602,8 @@ def execute_form_steps(
                 timeout_seconds=step.timeout_seconds,
                 cwd=script_cwd,
                 output=output,
+                controller=controller,
+                target_handle=target.handle if isinstance(target, WindowInfo) else None,
             )
             output(
                 f"  step {index}: script process finished in "
@@ -626,6 +654,8 @@ def execute_form_steps(
             # its own step is what makes "Tab to commit" visible in the file.
             if before_step is not None:
                 before_step(index, step)
+            if guard.check(f"stopped before key step {index}"):
+                raise RunnerAborted(f"focus changed while preparing key step {index}")
             executed += 1
             try:
                 press_keys(step.keys)
@@ -714,6 +744,10 @@ def execute_form_steps(
                 )
                 break
 
+        if guard.check(f"stopped before step {index}"):
+            # The operator could have moved the window or changed the selected
+            # row after this step resolved its target. Require a fresh attempt.
+            raise RunnerAborted(f"the run was paused after preparing step {index}")
         x, y = target.rect.center
         try:
             if isinstance(step, DoubleClickStep):

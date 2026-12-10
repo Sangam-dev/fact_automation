@@ -12,6 +12,8 @@ myvenv/
 htmlcov/
 scripts/*
 !scripts/uia_inspector.py
+!scripts/test_form.py
+!scripts/test_form.ps1
 # Deterministic fillers are part of registered automations, not generated data.
 !execution/scripts/
 !execution/scripts/*.py

@@ -192,6 +192,12 @@ class SafetyController:
                 self._condition.wait(timeout=0.2)
             return self._state is SafetyState.RUNNING
 
+    def poll_child(self, *, progressed: bool) -> bool:
+        """Check stop without blocking on pause, and beat when the child reports progress."""
+        if progressed:
+            self._watchdog.beat()
+        return self._state in (SafetyState.RUNNING, SafetyState.PAUSED)
+
     def wait(self, seconds: float) -> bool:
         """Sleep up to ``seconds`` while staying responsive to stop/pause."""
         deadline = time.monotonic() + max(0.0, seconds)

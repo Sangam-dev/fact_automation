@@ -1,10 +1,5 @@
 """How far one automation run got, and whether its Save is still unresolved.
 
-This is deliberately a *separate* record from :model:`core.state.store`, which
-tracks Excel rows in a batch (``pending`` is a list of row numbers). A step
-cursor is a different thing with different rules, and mixing them would either
-break that model's version check or make ``row_number`` mean two things.
-
 Two guards live here, because they are the difference between a resume and a
 duplicate invoice:
 

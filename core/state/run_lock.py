@@ -3,14 +3,18 @@
 Two runs at once interleave their clicks and keystrokes into the same
 application: duplicate records, and interleaved actions on one window. The lock is a file that holds the owner's process id;
 a lock whose process is gone was left behind by a crash and is taken over.
+An OS lock serializes ownership changes, including the creation and reading
+of the PID file.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import BinaryIO
 
 from core.config import project_root
 
@@ -55,13 +59,40 @@ class RunLock:
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path is not None else DEFAULT_RUN_LOCK
-        self._held = False
+        self._guard: BinaryIO | None = None
+
+    def _take_guard(self) -> BinaryIO:
+        # Keep this file in place. Deleting it would let two callers lock
+        # different files while each thinks it owns the same path.
+        try:
+            guard = self.path.with_suffix(self.path.suffix + ".guard").open("a+b")
+        except OSError as exc:
+            raise RunLockError(f"cannot open the run lock at {self.path}: {exc}") from exc
+        try:
+            guard.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            guard.close()
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise RunLockError("another run is already active") from None
+            raise RunLockError(f"cannot take the run lock at {self.path}: {exc}") from exc
+        return guard
 
     def acquire(self, note: str = "") -> None:
         """Take the lock, or raise when a live run already holds it."""
-        if self._held:
+        if self._guard is not None:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RunLockError(f"cannot prepare the run lock at {self.path}: {exc}") from exc
         payload = json.dumps(
             {
                 "pid": os.getpid(),
@@ -72,6 +103,15 @@ class RunLock:
             }
         )
 
+        guard = self._take_guard()
+        try:
+            self._write_owner(payload)
+        except BaseException:
+            guard.close()
+            raise
+        self._guard = guard
+
+    def _write_owner(self, payload: str) -> None:
         for _attempt in (1, 2):
             try:
                 handle = os.open(
@@ -88,20 +128,27 @@ class RunLock:
                 # The owner is gone: a crash left this behind.
                 self._remove()
                 continue
-            with os.fdopen(handle, "w", encoding="utf-8") as file:
-                file.write(payload)
-            self._held = True
+            except OSError as exc:
+                raise RunLockError(f"cannot create the run lock at {self.path}: {exc}") from exc
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as file:
+                    file.write(payload)
+            except OSError as exc:
+                raise RunLockError(f"cannot record the run lock owner at {self.path}: {exc}") from exc
             return
 
         raise RunLockError(f"could not take the run lock at {self.path}")
 
     def release(self) -> None:
         """Drop the lock if this process holds it."""
-        if not self._held:
+        if self._guard is None:
             return
-        self._held = False
-        if self._owner() == os.getpid():
-            self._remove()
+        guard, self._guard = self._guard, None
+        try:
+            if self._owner() == os.getpid():
+                self._remove()
+        finally:
+            guard.close()
 
     def _owner(self) -> int | None:
         try:

@@ -96,6 +96,37 @@ def test_uom_label_extracts_selected_unit_not_conversion_text() -> None:
     assert form_filler_1.uom_label("1. Bags (1 Bags = 1.0000 Bags)") == "Bags"
 
 
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_nonfinite_line_numbers_are_rejected(value):
+    _, _, errors = form_filler_1.check({
+        "lines": [{"product_code": "P1", "unitcode": "BAG", "quantity": value, "rate": value}]
+    })
+    assert len(errors) == 2
+
+
+def test_filler_attaches_to_the_verified_fact_window(monkeypatch):
+    from desktop.windows import window as windows
+
+    title = "FACT - Sale Order - Add"
+    monkeypatch.setattr(form_filler_1, "_top_windows", lambda: [(1, title), (2, title), (3, title)])
+    monkeypatch.setattr(form_filler_1, "_window_process_id", lambda hwnd: hwnd)
+    monkeypatch.setattr(windows, "process_path", lambda pid: "other.exe" if pid == 3 else "FACTERPNG.exe")
+    wrapped = SimpleNamespace(
+        element_info=SimpleNamespace(process_id=2), is_visible=lambda: True, window_text=lambda: title
+    )
+    desktop = SimpleNamespace(window=lambda handle: SimpleNamespace(wrapper_object=lambda: wrapped))
+    monkeypatch.setenv("FACT_SCRIPT_WINDOW_HANDLE", "2")
+    assert form_filler_1.find_sale_order(desktop) is wrapped
+
+    monkeypatch.setenv("FACT_SCRIPT_WINDOW_HANDLE", "3")
+    with pytest.raises(form_filler_1.Stop, match="verified FACT"):
+        form_filler_1.find_sale_order(desktop)
+
+    monkeypatch.delenv("FACT_SCRIPT_WINDOW_HANDLE")
+    with pytest.raises(form_filler_1.Stop, match="found 2"):
+        form_filler_1.find_sale_order(desktop)
+
+
 def test_grid_lookup_uses_scoped_name_and_preserves_variant_spellings():
     calls = []
     cell = SimpleNamespace(window_text=lambda: "Product Code   row 2")
