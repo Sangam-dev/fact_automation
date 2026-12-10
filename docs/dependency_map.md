@@ -40,10 +40,6 @@ ai.planners.grounding             -> ai.prompts.loader, ai.providers.gemini, cor
                                      desktop.windows.coordinates
 ai.planners.step_planner          -> ai.prompts.loader, ai.providers.gemini, core.config,
                                      desktop.screenshots.{capture,images}, desktop.types
-ai.validators.models              (no project imports)
-ai.validators.verification        -> ai.prompts.loader, ai.providers.gemini,
-                                     ai.validators.models, core.config,
-                                     desktop.screenshots.{capture,images}
 ```
 
 ## Execution engine
@@ -84,7 +80,6 @@ wizard.chat_ui  -> desktop.windows.topmost, wizard.wizard
 
 ```text
 core.config                     -> execution.actions.models
-core.state.store                -> core.config
 core.state.run_lock             -> core.config
 core.safety.controller          -> core.config
 core.safety.hotkeys             -> core.config

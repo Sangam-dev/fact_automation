@@ -14,9 +14,11 @@ three things that make that safe, pinned here:
 from __future__ import annotations
 
 import json
+import sys
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -42,6 +44,57 @@ from wizard.register import (
 )
 
 SCRIPT = "execution/scripts/form_filler_1.py"
+
+
+def test_child_process_receives_the_checkpoint_handle_and_reports_output() -> None:
+    output = []
+    failed, detail = form_steps.run_script(
+        [sys.executable, "-c", "import os; print(os.environ['FACT_SCRIPT_WINDOW_HANDLE'])"],
+        timeout_seconds=5,
+        target_handle=42,
+        output=output.append,
+    )
+    assert not failed
+    assert detail == "42"
+    assert output == ["  | 42"]
+
+
+def test_child_process_timeout_keeps_the_last_output() -> None:
+    failed, detail = form_steps.run_script(
+        [sys.executable, "-c", "import time; print('child started'); time.sleep(20)"],
+        timeout_seconds=1,
+        output=lambda _: None,
+    )
+    assert failed
+    assert "was stopped" in detail
+    assert "child started" in detail
+
+
+def test_stop_cancels_a_child_without_waiting_for_its_timeout() -> None:
+    with pytest.raises(RunnerAborted, match="stopped while waiting for the filler"):
+        form_steps.run_script(
+            [sys.executable, "-c", "import time; time.sleep(20)"],
+            timeout_seconds=10,
+            controller=SimpleNamespace(poll_child=lambda **_: False),
+            output=lambda _: None,
+        )
+
+
+def test_running_child_output_reports_progress_to_the_controller() -> None:
+    progress = []
+
+    def poll_child(*, progressed):
+        progress.append(progressed)
+        return True
+
+    failed, _ = form_steps.run_script(
+        [sys.executable, "-c", "import time; print('progress'); time.sleep(0.8)"],
+        timeout_seconds=5,
+        controller=SimpleNamespace(poll_child=poll_child),
+        output=lambda _: None,
+    )
+    assert not failed
+    assert any(progress)
 
 
 def _window() -> WindowInfo:

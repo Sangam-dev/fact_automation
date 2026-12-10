@@ -71,12 +71,15 @@ def test_the_launcher_runs_from_the_project_folder(tmp_path: Path) -> None:
 
 
 def test_the_launcher_prefers_the_projects_own_python(tmp_path: Path) -> None:
-    venv = tmp_path / "myvenv" / "Scripts" / "python.exe"
-    venv.parent.mkdir(parents=True)
-    venv.write_bytes(b"")
-
     text = render_launcher(NAME, project=tmp_path)
-    assert f"set \"PY={venv}\"" in text
+    assert r'set "PY=myvenv\Scripts\python.exe"' in text
+    assert r'set "PY=.venv\Scripts\python.exe"' in text
+
+
+def test_the_default_launcher_is_portable_and_resolves_dragged_values_first() -> None:
+    text = render_launcher(NAME)
+    assert r'cd /d "%~dp0..\..\.."' in text
+    assert text.index("%~f1") < text.index("cd /d")
 
 
 def test_the_launcher_falls_back_to_the_path_when_there_is_no_venv(
@@ -105,7 +108,7 @@ def test_the_launcher_waits_only_when_double_clicked(tmp_path: Path) -> None:
 def test_the_launcher_reports_the_exit_code_and_hands_it_back(tmp_path: Path) -> None:
     text = render_launcher(NAME, project=tmp_path, python_exe="python")
     assert 'set "CODE=%ERRORLEVEL%"' in text
-    assert "0 saved, 1 failed or unconfirmed, 2 blocked, 3 stopped" in text
+    assert "0 completed, 1 failed or unconfirmed, 2 blocked, 3 stopped" in text
     assert "endlocal & exit /b %CODE%" in text
 
 

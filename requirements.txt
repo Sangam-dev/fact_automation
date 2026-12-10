@@ -8,3 +8,4 @@ pywin32>=306
 comtypes>=1.2
 pywinauto>=0.6.8
 pyperclip>=1.8
+pynput>=1.7

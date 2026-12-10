@@ -23,10 +23,11 @@ from execution.scripts.form_filler_1 import (
     agent_replace_text,
     control_value,
     dialog_control,
+    find_sale_order as _find_sale_order,
+    focus_sale_order as _focus_sale_order,
     obey_hotkeys,
 )
 
-SALE_ORDER_TITLE = "Sale Order - Add"
 UDF_TITLE = "Enter Global Level UDF Details"
 UDF_DIALOG_ID = "frmGlobalUDF"
 GLOBAL_UDF_BUTTON_ID = "btnUDF"
@@ -152,38 +153,6 @@ def load_udf_values(
     except (OSError, json.JSONDecodeError) as exc:
         raise Stop(f"could not read the values JSON: {exc}") from exc
     return read_udf_values(document)
-
-
-def _find_sale_order(desktop):
-    matches = []
-    for window in desktop.windows():
-        try:
-            title = (window.window_text() or "").strip()
-            if title.endswith(SALE_ORDER_TITLE) and window.is_visible():
-                matches.append(window)
-        except Exception:
-            continue
-    if len(matches) != 1:
-        raise Stop(f"expected one visible Sale Order Add form, found {len(matches)}")
-    return matches[0]
-
-
-def _focus_sale_order(desktop, form):
-    from desktop.windows.window import focus_window, get_window
-
-    handle = int(form.handle)
-    try:
-        if not focus_window(get_window(handle)):
-            raise Stop("could not bring the Sale Order Add form to the foreground")
-        time.sleep(0.2)
-        form = desktop.window(handle=handle).wrapper_object()
-    except Stop:
-        raise
-    except Exception as exc:
-        raise Stop(f"could not focus the Sale Order Add form: {exc}") from exc
-    if not form.is_visible() or not form.is_enabled():
-        raise Stop("the Sale Order Add form is not active after focusing it")
-    return form
 
 
 def _click_udf_opener(form) -> None:
@@ -580,8 +549,6 @@ def fill_udf_page(
 
     desktop = Desktop(backend="uia")
     form = _find_sale_order(desktop)
-    if not form.is_enabled():
-        raise Stop("the Sale Order Add form is disabled; another dialog may be open")
     form = _focus_sale_order(desktop, form)
     process_id = int(form.element_info.process_id)
 

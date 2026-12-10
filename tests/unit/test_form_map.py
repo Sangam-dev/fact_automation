@@ -11,6 +11,7 @@ from execution.forms.form_map import (
     DERIVED_KINDS,
     FormMapError,
     compile_file,
+    compile_form_map,
     dump_json,
     load_form_map,
 )
@@ -27,6 +28,8 @@ CAPTURES = {"first_part", "second_part"}
 
 @pytest.fixture(scope="module")
 def form():
+    if not all(path.is_file() for path in DUMPS):
+        pytest.skip("private FACT form-map captures are not present")
     return compile_file(SOURCE, DUMPS)
 
 
@@ -92,33 +95,32 @@ def test_actions_are_resolved(form):
         assert resolved["save_new"][capture].control_type == "Button"
 
 
-def test_ambiguous_automation_id_is_rejected(tmp_path):
-    source = json.loads(SOURCE.read_text(encoding="utf-8"))
-    source["header"][1]["automation_id"] = "NepDateEdit"  # four matches in the tree
-    broken = tmp_path / "broken.source.json"
-    broken.write_text(json.dumps(source), encoding="utf-8")
-
-    with pytest.raises(FormMapError, match="ambiguous"):
-        compile_file(broken, DUMPS)
-
-
-def test_unknown_control_is_rejected(tmp_path):
-    source = json.loads(SOURCE.read_text(encoding="utf-8"))
-    source["header"][1]["automation_id"] = "noSuchControl"
-    broken = tmp_path / "broken.source.json"
-    broken.write_text(json.dumps(source), encoding="utf-8")
-
-    with pytest.raises(FormMapError, match="not in the captured window"):
-        compile_file(broken, DUMPS)
+@pytest.mark.parametrize(
+    ("ids", "error"), [(["field", "field"], "ambiguous"), (["other"], "not in the captured window")]
+)
+def test_invalid_field_selectors_are_rejected(ids, error):
+    source = {
+        "form_id": "test",
+        "title_contains": "Test",
+        "process": "test.exe",
+        "header": [{"key": "field", "label": "Field", "automation_id": "field", "kind": "text"}],
+    }
+    controls = [{"automation_id": value, "path": str(i)} for i, value in enumerate(ids)]
+    dumps = {"fixture": {"windows": [{"uia": {"children": controls}}]}}
+    with pytest.raises(FormMapError, match=error):
+        compile_form_map(source, dumps)
 
 
-def test_committed_map_round_trips_through_the_loader(form):
+def test_committed_map_round_trips_through_the_loader():
     loaded = load_form_map(COMMITTED)
-    assert loaded == form
+    assert json.loads(dump_json(loaded)) == json.loads(COMMITTED.read_text(encoding="utf-8"))
     assert loaded.field("order_date").resolved["first_part"].control_type == "Pane"
 
 
 def test_committed_map_matches_the_source_and_dumps(form):
-    assert dump_json(form) == COMMITTED.read_text(encoding="utf-8"), (
-        "config/forms/sale_order.json is stale; run scripts/build_form_map.py"
-    )
+    actual = json.loads(dump_json(form))
+    expected = json.loads(COMMITTED.read_text(encoding="utf-8"))
+    for data in (actual, expected):
+        for capture in data["captures"]:
+            capture["file"] = Path(capture["file"]).name
+    assert actual == expected, "config/forms/sale_order.json is stale"
