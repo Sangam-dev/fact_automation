@@ -49,13 +49,18 @@ if errorlevel 1 (
 )
 
 echo.
-echo Optional: this changes the current Windows power plan while on AC power.
-choice /C YN /M "Set display and sleep timeout to Never on AC power"
+echo Optional: this changes the current Windows power plan on AC and battery.
+echo WARNING: Never timeouts can drain the battery quickly and may shut down the PC.
+choice /C YN /M "Set display and sleep timeout to Never on AC and battery"
 if errorlevel 2 goto :power_settings_done
 powercfg /change monitor-timeout-ac 0
-if errorlevel 1 echo WARNING: Could not change the display timeout; set it in Windows Settings.
+if errorlevel 1 echo WARNING: Could not change the AC display timeout; set it in Windows Settings.
 powercfg /change standby-timeout-ac 0
-if errorlevel 1 echo WARNING: Could not change the sleep timeout; set it in Windows Settings.
+if errorlevel 1 echo WARNING: Could not change the AC sleep timeout; set it in Windows Settings.
+powercfg /change monitor-timeout-dc 0
+if errorlevel 1 echo WARNING: Could not change the battery display timeout; set it in Windows Settings.
+powercfg /change standby-timeout-dc 0
+if errorlevel 1 echo WARNING: Could not change the battery sleep timeout; set it in Windows Settings.
 :power_settings_done
 
 echo Starting the local API, desktop worker, and ngrok tunnel...

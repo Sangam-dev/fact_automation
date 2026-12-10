@@ -5,7 +5,7 @@
   "updated_at": "2026-12-01T21:48:36",
   "verified": false,
   "wait_seconds": 15.0,
-  "pause_after_click_seconds": 0.2,
+  "pause_after_click_seconds": 0.0,
   "app": {
     "title_contains": "",
     "process_name": "FACTERPNG.exe",

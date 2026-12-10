@@ -123,7 +123,10 @@ def _wait(controller: SafetyController | None, seconds: float) -> bool:
 
 
 def _progress_percent(
-    inspection: UIAInspection, automation_id: str
+    inspection: UIAInspection,
+    automation_id: str,
+    *,
+    use_snapshot_on_error: bool = True,
 ) -> tuple[float | None, str]:
     """Read one live UIA progress value as a percentage."""
     matches = [
@@ -140,7 +143,12 @@ def _progress_percent(
     candidate = matches[0]
     try:
         raw = inspection.read_value(candidate.candidate_id)
-    except (UIAError, AttributeError):
+    except (UIAError, AttributeError) as exc:
+        if not use_snapshot_on_error:
+            return (
+                None,
+                f"ProgressBar id={automation_id!r} could not be read live: {exc}",
+            )
         raw = candidate.value
     match = re.search(r"[-+]?\d+(?:[.,]\d+)?", str(raw or ""))
     if match is None:
@@ -398,6 +406,10 @@ def execute_form_steps(
         stable_since: float | None = None
         last_value: float | None = None
         last_issue = "no progress reading yet"
+        live_reads = 0
+        refresh_scans = 0
+        max_live_read_seconds = 0.0
+        max_refresh_scan_seconds = 0.0
         output(
             f"  step {step_number}: waiting for progress bar "
             f"{condition.automation_id!r} to reach {condition.target_percent:g}%"
@@ -405,42 +417,64 @@ def execute_form_steps(
 
         while True:
             guard.check(f"stopped while waiting for progress before step {step_number}")
-            try:
-                # This is a readiness wait on the existing View window, not a
-                # screen transition. Re-read that exact handle to avoid switching
-                # to another FACT window while its list is still loading.
-                inspection = inspect_window(window)
-            except UIAError as exc:
-                last_issue = str(exc)
+            read_started = time.monotonic()
+            last_value, issue = _progress_percent(
+                inspection,
+                condition.automation_id,
+                use_snapshot_on_error=False,
+            )
+            live_reads += 1
+            max_live_read_seconds = max(
+                max_live_read_seconds, time.monotonic() - read_started
+            )
+
+            if issue:
+                # The progress control can be recreated while FACT refreshes
+                # the list. Rebuild the tree only when the cached live element
+                # is missing or unreadable, not on every poll.
+                scan_started = time.monotonic()
+                refresh_scans += 1
+                try:
+                    inspection = inspect_window(window)
+                    last_value, issue = _progress_percent(
+                        inspection, condition.automation_id
+                    )
+                except UIAError as exc:
+                    last_value = None
+                    issue = str(exc)
+                finally:
+                    max_refresh_scan_seconds = max(
+                        max_refresh_scan_seconds,
+                        time.monotonic() - scan_started,
+                    )
+
+            if issue:
+                last_issue = issue
+            if last_value is not None and last_value >= condition.target_percent:
+                if stable_reads == 0:
+                    stable_since = time.monotonic()
+                stable_reads += 1
+                if stable_reads >= condition.stable_reads:
+                    now = time.monotonic()
+                    stable_elapsed = (
+                        now - stable_since if stable_since is not None else 0.0
+                    )
+                    output(
+                        f"  step {step_number}: progress is "
+                        f"{last_value:g}% (ready in "
+                        f"{now - wait_started:.2f}s; "
+                        f"{condition.target_percent:g}% confirmed over "
+                        f"{stable_elapsed:.2f}s; {live_reads} live read(s), "
+                        f"{refresh_scans} full refresh scan(s), "
+                        f"max live read {max_live_read_seconds:.3f}s, "
+                        f"max refresh {max_refresh_scan_seconds:.3f}s)"
+                    )
+                    return True
+            else:
                 stable_reads = 0
                 stable_since = None
-            else:
-                last_value, issue = _progress_percent(
-                    inspection, condition.automation_id
-                )
-                if issue:
-                    last_issue = issue
-                if last_value is not None and last_value >= condition.target_percent:
-                    if stable_reads == 0:
-                        stable_since = time.monotonic()
-                    stable_reads += 1
-                    if stable_reads >= condition.stable_reads:
-                        now = time.monotonic()
-                        stable_elapsed = (
-                            now - stable_since if stable_since is not None else 0.0
-                        )
-                        output(
-                            f"  step {step_number}: progress is "
-                            f"{last_value:g}% (ready in "
-                            f"{now - wait_started:.2f}s; 100% confirmed over "
-                            f"{stable_elapsed:.2f}s)"
-                        )
-                        return True
-                else:
-                    stable_reads = 0
-                    stable_since = None
-                    if last_value is not None:
-                        last_issue = f"currently {last_value:g}%"
+                if last_value is not None:
+                    last_issue = f"currently {last_value:g}%"
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -454,7 +488,10 @@ def execute_form_steps(
                     f"{condition.automation_id!r} did not reach "
                     f"{condition.target_percent:g}% within "
                     f"{condition.timeout_seconds:g}s ({current}); "
-                    f"{button_label!r} was not clicked"
+                    f"{button_label!r} was not clicked "
+                    f"({live_reads} live read(s), {refresh_scans} full refresh "
+                    f"scan(s), max live read {max_live_read_seconds:.3f}s, "
+                    f"max refresh {max_refresh_scan_seconds:.3f}s)"
                 )
                 return False
             sleep(min(SETTLE_POLL_SECONDS, remaining))
@@ -515,6 +552,12 @@ def execute_form_steps(
                 f"{time.monotonic() - script_started:.2f}s"
             )
             if failed:
+                user_stop_markers = (
+                    "stopped from the automation hotkey",
+                    "aborted (Ctrl+Alt+X)",
+                )
+                if any(marker in detail for marker in user_stop_markers):
+                    raise RunnerAborted(detail)
                 message = f"step {index} (run {step.script!r}): {detail}"
                 if step.optional:
                     warnings.append(f"{message}; skipped")
@@ -525,16 +568,16 @@ def execute_form_steps(
             executed += 1
             if detail:
                 output(f"    {detail}")
-            # Consecutive run steps are independent subprocesses. The next
-            # step's precondition checks the screen before it starts, so a full
-            # attach and UIA-tree scan here would duplicate that check.
+            # Persist completion before handing off. A following script has
+            # its own form-specific UIA checks, and its state checkpoint reads
+            # the required controls; avoid a duplicate full-tree scan here.
+            if on_step is not None:
+                on_step(index, step)
             if (
                 before_step is not None
                 and index < len(steps)
                 and isinstance(steps[index], ScriptStep)
             ):
-                if on_step is not None:
-                    on_step(index, step)
                 continue
             try:
                 inspection = screen_when_drawn(settle_seconds)
@@ -544,8 +587,6 @@ def execute_form_steps(
                     f"{step.script!r}: {exc}"
                 )
                 break
-            if on_step is not None:
-                on_step(index, step)
             continue
         elif isinstance(step, KeyStep):
             # A key press aims at nothing: it goes to whatever has focus, which
@@ -560,6 +601,8 @@ def execute_form_steps(
                 problems.append(f"step {index} (key {step.keys!r}): {exc}")
                 break
             output(f"  step {index}: key {step.keys!r}")
+            if on_step is not None:
+                on_step(index, step)
             if pause_after_click > 0:
                 sleep(pause_after_click)
             try:
@@ -570,8 +613,6 @@ def execute_form_steps(
                     f"pressing {step.keys!r}: {exc}"
                 )
                 break
-            if on_step is not None:
-                on_step(index, step)
             continue
         else:
             action = "fill"
