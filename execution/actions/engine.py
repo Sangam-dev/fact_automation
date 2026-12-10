@@ -306,9 +306,10 @@ def execute_form_steps(
     values_file: str | Path | None = None,
     job_id: str = "",
     script_cwd: str | Path | None = None,
-    before_step: Callable[[int, FormStep], bool] | None = None,
+    before_step: Callable[[int, FormStep], bool | UIAInspection] | None = None,
     on_step: Callable[[int, FormStep], None] | None = None,
     reacquire: Callable[[], tuple[WindowInfo, UIAInspection]] | None = None,
+    checkpoint_handoff: bool = False,
     sleep: Callable[[float], None] = time.sleep,
     output: Callable[[str], None] = print,
 ) -> PlanResult:
@@ -328,6 +329,9 @@ def execute_form_steps(
     ``before_step`` is called before a step does anything - a precondition, so
     an exception from it runs nothing - and ``on_step`` after it genuinely
     finished, which is where a caller records its checkpoint.
+    A checkpoint can supply the inspection for a checked click. With
+    ``checkpoint_handoff``, adjacent click and script steps omit the eager
+    refresh and let the next checkpoint establish the live target.
 
     ``values_file`` and ``job_id`` are what a ``run`` step's placeholders stand
     for; ``script_cwd`` is where a script is started (the project root). A
@@ -373,14 +377,40 @@ def execute_form_steps(
                     raise
                 sleep(SETTLE_POLL_SECONDS)
 
+    def defer_to_next_checkpoint(index: int) -> bool:
+        if (
+            checkpoint_handoff
+            and before_step is not None
+            and index < len(steps)
+            and isinstance(steps[index], (ClickStep, DoubleClickStep, ScriptStep))
+        ):
+            # FACT can destroy the old window as soon as input is sent.
+            guard.set_window(None)
+            return True
+        return False
+
+    def inspect_checkpoint(index: int, step: FormStep) -> UIAInspection:
+        assert before_step is not None
+        nonlocal window
+        checked = before_step(index, step)
+        if isinstance(checked, UIAInspection):
+            window = checked.window
+            guard.set_window(window)
+            return checked
+        if checked:
+            return screen_when_drawn(settle_seconds)
+        return inspection
+
     def target_when_drawn(
-        label: str, control_types: Sequence[str], seconds: float
+        label: str, control_types: Sequence[str], seconds: float,
+        refresh_target: Callable[[], UIAInspection] | None = None,
     ) -> tuple[ResolvedTarget | None, str]:
         """Resolve a control, waiting for a form that is still being drawn.
 
         The same rule as :func:`screen_when_drawn`, one level down: the window
         is there but the field the step types into has not been painted yet.
         """
+        nonlocal inspection
         deadline = time.monotonic() + max(0.0, seconds)
         while True:
             found, warning = resolve_page_target(
@@ -390,7 +420,7 @@ def execute_form_steps(
                 return found, warning
             sleep(SETTLE_POLL_SECONDS)
             try:
-                read_again()
+                inspection = refresh_target() if refresh_target is not None else read_again()
             except UIAError:
                 # The window went away while we looked: keep waiting for it.
                 continue
@@ -573,6 +603,8 @@ def execute_form_steps(
             # the required controls; avoid a duplicate full-tree scan here.
             if on_step is not None:
                 on_step(index, step)
+            if defer_to_next_checkpoint(index):
+                continue
             if (
                 before_step is not None
                 and index < len(steps)
@@ -635,18 +667,18 @@ def execute_form_steps(
             # means a missing control is reported as "the screen is not the
             # expected one" instead of a misleading "no match".
             checkpoint_ran = True
-            if before_step(index, step):
-                try:
-                    inspection = screen_when_drawn(settle_seconds)
-                except UIAError as exc:
-                    problems.append(
-                        f"step {index}: could not re-read the window after the "
-                        f"checkpoint: {exc}"
-                    )
-                    break
+            try:
+                inspection = inspect_checkpoint(index, step)
+            except UIAError as exc:
+                problems.append(
+                    f"step {index}: could not re-read the window after the "
+                    f"checkpoint: {exc}"
+                )
+                break
 
         target, warning = target_when_drawn(
-            label, control_types, settle_seconds
+            label, control_types, settle_seconds,
+            (lambda: inspect_checkpoint(index, step)) if is_click and checkpoint_handoff else None,
         )
         if warning:
             warnings.append(f"step {index}: {warning}")
@@ -711,6 +743,8 @@ def execute_form_steps(
             # screen so an unexpected modal cannot make a Save click replayable.
             if on_step is not None:
                 on_step(index, step)
+            if defer_to_next_checkpoint(index):
+                continue
             try:
                 inspection = screen_when_drawn(settle_seconds)
             except UIAError as exc:

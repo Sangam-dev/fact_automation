@@ -21,6 +21,7 @@ from execution.scripts.form_filler_1 import (
     agent_click,
     agent_replace_text,
     control_value,
+    controls_by_id,
     dialog_control,
     obey_hotkeys,
     settle,
@@ -149,11 +150,7 @@ def _focus_sale_order(desktop, form):
 
 
 def _click_remarks_button(form) -> None:
-    matches = [
-        control
-        for control in form.descendants()
-        if (control.element_info.automation_id or "") == REMARKS_BUTTON_ID
-    ]
+    matches = controls_by_id(form, REMARKS_BUTTON_ID)
     if len(matches) != 1:
         raise Stop(
             f"Remarks button {REMARKS_BUTTON_ID!r} matched {len(matches)} controls; "

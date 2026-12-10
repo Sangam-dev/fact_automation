@@ -60,12 +60,18 @@ from core.automation.resume import ResumePlan, plan_resume
 from core.config import AgentConfig
 from core.runtime.errors import RunnerAborted
 from core.safety.controller import SafetyController
-from desktop.state.fact import FactError, attach as attach_fact, detect_state
+from desktop.state.fact import (
+    DETECT_SECONDS,
+    FactError,
+    attach as attach_fact,
+    detect_state,
+    window_for,
+)
 from desktop.state.recognizer import StateMatch
 from desktop.state.states import StateTable, StateTableError, load_state_table
 from desktop.types import WindowInfo
 from desktop.uia.uia import UIAError, UIAInspection, inspect_window
-from desktop.windows.window import WindowError
+from desktop.windows.window import WindowError, is_foreground, keep_windows_pinned
 from desktop.input.input import (
     InputError,
     click_checked,
@@ -79,7 +85,7 @@ from execution.actions.engine import (
     execute_form_steps,
 )
 from execution.verification.controls import resolve_page_target
-from execution.actions.models import FormStep
+from execution.actions.models import ClickStep, DoubleClickStep, FormStep
 from execution.verification.confirmation import SaveConfirmer
 from execution.workflows.runner import (
     COMPLETED,
@@ -167,7 +173,7 @@ def _screen_note(detect_now: Callable[[], StateMatch]) -> str:
 
 
 def _wait_for_state(
-    detect_now: Callable[[], StateMatch],
+    read_state: Callable[[float], StateMatch],
     expected: str,
     *,
     seconds: float,
@@ -175,14 +181,17 @@ def _wait_for_state(
     sleep: Callable[[float], None],
 ) -> StateMatch:
     """Read the screen until it shows ``expected``, or the time runs out."""
-    match = detect_now()
-    waited = 0.0
-    while match.state_id != expected and waited < seconds:
-        step = interval if interval > 0 else seconds
-        sleep(step)
-        waited += step
-        match = detect_now()
-    return match
+    deadline = time.monotonic() + seconds
+    budget = min(DETECT_SECONDS, seconds) if seconds > 0 else DETECT_SECONDS
+    while True:
+        match = read_state(budget)
+        remaining = deadline - time.monotonic()
+        if match.state_id == expected or match.read_timed_out or remaining <= 0:
+            return match
+        sleep(min(interval, remaining) if interval > 0 else remaining)
+        budget = min(DETECT_SECONDS, deadline - time.monotonic())
+        if budget <= 0:
+            return match
 
 
 
@@ -232,7 +241,7 @@ def _dismiss_idle_timeout_dialog(
     table: StateTable,
     wait_seconds: float,
     interval: float,
-    detect_now: Callable[[], StateMatch],
+    read_state: Callable[[float], StateMatch],
     attach: Callable[..., WindowInfo],
     inspect: Callable[[WindowInfo], UIAInspection],
     sleep: Callable[[float], None],
@@ -333,7 +342,7 @@ def _dismiss_idle_timeout_dialog(
     output("  FACT 10-minute timeout confirmed; clicked its OK button once")
     try:
         recovered = _wait_for_state(
-            detect_now,
+            read_state,
             _IDLE_TIMEOUT_LOGIN_STATE,
             seconds=wait_seconds,
             interval=interval,
@@ -451,7 +460,11 @@ def run_automation(
     # be told to wait longer without editing code; a caller that passes a value
     # explicitly (tests, a future --wait flag) still wins.
     wait_seconds = plan.wait_seconds if checkpoint_seconds is None else checkpoint_seconds
-    detect_now = detector or (lambda: detect_state(table))
+    def read_state(seconds: float) -> StateMatch:
+        return detector() if detector is not None else detect_state(table, seconds=seconds)
+
+    def detect_now() -> StateMatch:
+        return read_state(DETECT_SECONDS)
 
     try:
         item = load_progress(name, progress_root)
@@ -525,7 +538,9 @@ def run_automation(
     if item is None:
         item = new_progress(name, values, rows=rows, when=_now())
 
+    initial_read_started = time.monotonic()
     screen = detect_now()
+    output(f"  initial screen recognition: {time.monotonic() - initial_read_started:.2f}s")
     if _is_timeout_message_box_candidate(screen):
         has_recorded_progress = item.cursor > 0 or bool(item.completed)
         if controller is not None and not controller.check():
@@ -542,7 +557,7 @@ def run_automation(
                 table=table,
                 wait_seconds=wait_seconds,
                 interval=checkpoint_interval,
-                detect_now=detect_now,
+                read_state=read_state,
                 attach=attach,
                 inspect=inspect,
                 sleep=sleep,
@@ -670,6 +685,20 @@ def run_automation(
             resume=resume,
         )
 
+    steps = plan.steps
+    once_steps, row_steps = plan.split_steps()
+    checkpoint_handoff = (
+        execute is execute_form_steps
+        and bool(config.app.process_name)
+        and plan.save.mode == "steps"
+        and not row_steps
+        and not (rules and rules.rules)
+        and all(
+            step.action in {"click", "double_click", "run"} and not step.optional
+            for step in steps
+        )
+    )
+    started = time.monotonic()
     try:
         start_state = plan.steps[resume.index].checkpoint.state
         start_handle = (
@@ -677,16 +706,49 @@ def run_automation(
             if screen.window is not None and screen.window.handle
             else None
         )
-        # Keep the window that established the resume decision. FACT often has
-        # multiple pinned top-level windows; a generic reattach could select
-        # the main menu after we chose a form step.
-        window = attach(
-            config.app,
-            seconds=wait_seconds,
-            expected_state=start_state,
-            expected_handle=start_handle,
+        window = None
+        attach_options = {}
+        if (
+            checkpoint_handoff and attach is attach_fact
+            and steps[resume.index].action in {"click", "double_click"}
+            and screen.state_id == start_state and start_handle
+        ):
+            # The first click will check the live state again. If the same
+            # window is already in front, preparing the guard needs only a
+            # native window snapshot and pinning, not a UIA attach round trip.
+            if is_foreground(start_handle):
+                try:
+                    live = window_for(screen)
+                except FactError:
+                    live = None
+                if (
+                    live is not None and screen.window is not None
+                    and live.title == screen.window.title
+                    and live.class_name == screen.window.class_name
+                    and live.process_name.casefold().removesuffix(".exe")
+                    == config.app.process_name.casefold().removesuffix(".exe")
+                    and is_foreground(live.handle)
+                ):
+                    window = live
+                    if config.app.pin_window:
+                        keep_windows_pinned(window.process_name)
+            # A focus change still requires live confirmation of the exact
+            # state and handle inside attach.
+            attach_options["initial_match"] = screen
+        if window is None:
+            window = attach(
+                config.app,
+                seconds=wait_seconds,
+                expected_state=start_state,
+                expected_handle=start_handle,
+                **attach_options,
+            )
+        # In a click/script plan the first click acquires its own inspected
+        # window at the checkpoint, and scripts attach to their own forms.
+        inspection = (
+            UIAInspection(window=window, candidates=(), _controls={})
+            if checkpoint_handoff else inspect(window)
         )
-        inspection = inspect(window)
     except (FactError, WindowError, UIAError) as exc:
         return AutomationRun(
             status=FAILED,
@@ -696,6 +758,7 @@ def run_automation(
             resume=resume,
             progress=item,
         )
+    output(f"  initial screen attach: {time.monotonic() - started:.2f}s")
 
     # FACT swaps windows between screens (Login -> Main, View -> Add). The
     # executor is handed a refresh hook so a click that replaces the window is
@@ -706,6 +769,7 @@ def run_automation(
     }
 
     def refresh() -> tuple[WindowInfo, UIAInspection]:
+        started = time.monotonic()
         try:
             fresh_window = attach(config.app, seconds=wait_seconds)
             fresh_inspection = inspect(fresh_window)
@@ -713,6 +777,7 @@ def run_automation(
             raise UIAError(str(exc)) from exc
         screen_state["window"] = fresh_window
         screen_state["inspection"] = fresh_inspection
+        output(f"  screen refresh: {time.monotonic() - started:.2f}s")
         return fresh_window, fresh_inspection
 
     def _apply_rule(spot: str, expected: str, match: StateMatch) -> bool:
@@ -790,7 +855,7 @@ def run_automation(
             inspection = screen_state["inspection"]
         wanted = rule.expect or expected
         recovered = _wait_for_state(
-            detect_now,
+            read_state,
             wanted,
             seconds=wait_seconds,
             interval=checkpoint_interval,
@@ -827,32 +892,33 @@ def run_automation(
                 progress=item,
             )
 
-    steps = plan.steps
-    once_steps, row_steps = plan.split_steps()
     config_steps = list(config.workflow.steps)
     once_config = config_steps[: len(once_steps)]
     row_config = config_steps[len(once_steps) :]
 
-    def _checkpoint(offset: int, where: str = "") -> Callable[[int, FormStep], bool]:
+    def _checkpoint(
+        offset: int, where: str = ""
+    ) -> Callable[[int, FormStep], bool | UIAInspection]:
         """Hold a step until the screen it belongs on is actually showing.
 
         A checkpoint is a precondition, not a promise: clicking "Add" is
         *followed* by a different screen, so checking afterwards would fail
         every navigation step in the plan. Nothing has run when this raises.
 
-        Returns ``True`` when the confirmed screen is a different window from
+        A checked click may receive its fresh inspection directly. The
+        traditional path returns ``True`` when the screen is a different window from
         the one the executor is holding; the executor then re-reads before it
         aims, so a click after a modal transition cannot use the old window's
         coordinates.
         """
 
-        def checkpoint_before(position: int, _step: FormStep) -> bool:
+        def checkpoint_before(position: int, step: FormStep) -> bool | UIAInspection:
             record = steps[offset + position - 1]
             expected = record.checkpoint.state
             spot = f"{where}, step {position}" if where else f"step {offset + position}"
             checkpoint_started = time.monotonic()
             match = _wait_for_state(
-                detect_now,
+                read_state,
                 expected,
                 seconds=wait_seconds,
                 interval=checkpoint_interval,
@@ -860,7 +926,7 @@ def run_automation(
             )
             checkpoint_elapsed = time.monotonic() - checkpoint_started
             if match.state_id != expected:
-                if _apply_rule(spot, expected, match):
+                if not match.read_timed_out and _apply_rule(spot, expected, match):
                     # The rule clicked and re-read the screen, so the executor's
                     # inspection is stale even if the recovered handle is the
                     # same. Ask it to re-read before it aims.
@@ -876,6 +942,35 @@ def run_automation(
                 f"  checkpoint {expected}: ok ({spot}, "
                 f"{checkpoint_elapsed:.2f}s)"
             )
+            if checkpoint_handoff and isinstance(step, (ClickStep, DoubleClickStep)):
+                started = time.monotonic()
+                try:
+                    live_window = window_for(match)
+                    actual_process = live_window.process_name.casefold().removesuffix(".exe")
+                    expected_process = config.app.process_name.casefold().removesuffix(".exe")
+                    if (
+                        actual_process != expected_process
+                        or match.window is None
+                        or live_window.title != match.window.title
+                        or live_window.class_name != match.window.class_name
+                    ):
+                        raise UIAError("the checkpoint window changed before inspection")
+                    if config.app.require_foreground and not is_foreground(live_window.handle):
+                        # Focusing a FACT modal can change the state. Confirm
+                        # the same state and handle if focus has to be moved.
+                        live_window = attach(
+                            config.app,
+                            seconds=wait_seconds,
+                            expected_state=expected,
+                            expected_handle=live_window.handle,
+                        )
+                    checked = inspect(live_window)
+                except (FactError, WindowError) as exc:
+                    raise UIAError(str(exc)) from exc
+                screen_state["window"] = checked.window
+                screen_state["inspection"] = checked
+                output(f"  {spot}: inspect checkpoint window {time.monotonic() - started:.2f}s")
+                return checked
             current = screen_state.get("window")
             confirmed = (
                 int(match.window.handle or 0)
@@ -936,6 +1031,7 @@ def run_automation(
             before_step=_checkpoint(offset, where) if stage_steps else None,
             on_step=_record(offset) if stage_steps else None,
             reacquire=refresh if stage_steps else None,
+            checkpoint_handoff=checkpoint_handoff,
             sleep=sleep,
             output=output,
         )

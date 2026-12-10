@@ -8,6 +8,7 @@ that overruns is abandoned with a message a person can act on.
 
 from __future__ import annotations
 
+import threading
 import time
 
 from desktop.state import fact
@@ -15,8 +16,13 @@ from desktop.state.recognizer import StateMatch
 
 
 def test_a_read_that_overruns_is_abandoned_with_a_reason(monkeypatch) -> None:
+    finish = threading.Event()
+    reader = None
+
     def slow(table, *, process=None):
-        time.sleep(2.0)
+        nonlocal reader
+        reader = threading.current_thread()
+        finish.wait(timeout=5)
         return StateMatch(state_id="04_view")
 
     # fact.py holds its own reference to the recogniser, so that is what has to
@@ -24,13 +30,21 @@ def test_a_read_that_overruns_is_abandoned_with_a_reason(monkeypatch) -> None:
     # place and the test would be measuring nothing.
     monkeypatch.setattr(fact, "detect", slow)
 
-    started = time.monotonic()
-    match = fact.detect_state(seconds=0.1)
-
-    assert time.monotonic() - started < 1.5
-    assert match.state_id == "UNKNOWN"
-    assert "did not answer" in match.detail
-    assert match.known is False
+    try:
+        started = time.monotonic()
+        match = fact.detect_state(seconds=0.1)
+        assert time.monotonic() - started < 1.5
+        assert match.state_id == "UNKNOWN"
+        assert "did not answer" in match.detail
+        assert match.known is False
+        assert match.read_timed_out
+        second = fact.detect_state(seconds=0.1)
+        assert "still running" in second.detail
+        assert second.read_timed_out
+    finally:
+        finish.set()
+        if reader is not None:
+            reader.join(timeout=2)
 
 
 def test_a_fast_read_is_returned_as_the_recogniser_answered(monkeypatch) -> None:
