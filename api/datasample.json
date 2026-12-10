@@ -1,0 +1,23 @@
+{
+  "header": {
+    "currency": "NPR",
+    "customer_code": "DEMO-CUST",
+    "remarks": "Example sales order"
+  },
+  "paymentMethod": "BG",
+  "plant": "SUNWOL",
+  "deliveryAddress": "Example delivery address",
+  "deliveryContact": "Demo Contact",
+  "deliveryContactNumber": "0000000000",
+  "truckArrangement": "SELF",
+  "vehicleNumber": "DEMO-VEHICLE",
+  "order_remarks": "Example for API validation",
+  "lines": [
+    {
+      "product_code": "DEMO-001",
+      "quantity": 1,
+      "unitcode": "BAG",
+      "rate": 0
+    }
+  ]
+}
