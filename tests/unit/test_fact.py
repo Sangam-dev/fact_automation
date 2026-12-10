@@ -107,6 +107,23 @@ def test_wait_for_screen_rejects_a_different_screen_after_focus(monkeypatch) -> 
         )
 
 
+def test_initial_observation_avoids_the_redundant_read_before_refocusing(monkeypatch) -> None:
+    initial = _known("05_add", 8)
+    events = []
+    monkeypatch.setattr(fact, "get_window", lambda handle: _window(handle))
+    monkeypatch.setattr(fact, "focus_window", lambda window: events.append("focus") or True)
+    monkeypatch.setattr(
+        fact, "detect", lambda *_args, **_kwargs: events.append("read") or initial
+    )
+    window, match = fact.wait_for_screen(
+        _table(), config=AppConfig(process_name=fact.FACT_PROCESS, pin_window=False),
+        expected_state="05_add", expected_handle=8, initial_match=initial, seconds=0.0,
+    )
+    assert window.handle == 8
+    assert match == initial
+    assert events == ["focus", "read"]
+
+
 def test_wait_for_screen_fails_with_the_recognisers_own_message(monkeypatch) -> None:
     monkeypatch.setattr(
         fact, "detect", lambda table, process: StateMatch(state_id=POPUP, detail="popup")

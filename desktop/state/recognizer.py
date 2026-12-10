@@ -192,6 +192,7 @@ class StateMatch:
     stack: tuple[str, ...] = ()
     pending: StateSpec | None = None
     detail: str = ""
+    read_timed_out: bool = False
 
     @property
     def known(self) -> bool:
@@ -423,13 +424,28 @@ def _window_auto_id(handle: int) -> str:
         return ""
 
 
-def _scan_controls(handle: int) -> tuple[ControlView, ...] | None:
+def _state_control_ids(window: WindowView, table: StateTable) -> frozenset[str] | None:
+    needs = [
+        need
+        for spec in table.states if _identity_matches(spec, window)
+        for need in (*spec.match.require, *spec.match.forbid)
+    ]
+    if not needs or any(need.name or not (need.auto_id or "").strip() for need in needs):
+        return None
+    return frozenset((need.auto_id or "").strip().casefold() for need in needs)
+
+
+def _scan_controls(
+    handle: int, control_ids: frozenset[str] | None = None
+) -> tuple[ControlView, ...] | None:
     """Read one window's control list through the automation-facing scanner."""
     from desktop.uia.uia import inspect_window
     from desktop.windows.window import get_window
 
     try:
-        inspection = inspect_window(get_window(handle), max_elements=800)
+        inspection = inspect_window(
+            get_window(handle), max_elements=800, state_check=True, state_control_ids=control_ids
+        )
     except Exception:
         return None
     return tuple(
@@ -447,6 +463,7 @@ def observe(
     process: str,
     *,
     scan_handles: Iterable[int] = (),
+    state_table: StateTable | None = None,
 ) -> Observation:
     """Read the target process's visible windows from the live desktop.
 
@@ -470,17 +487,18 @@ def observe(
             # the state; reading it costs a UIA round trip each time.
             break
         handle = int(info.handle)
-        windows.append(
-            WindowView(
-                title=info.title,
-                class_name=info.class_name,
-                auto_id=_window_auto_id(handle),
-                z_order=z_order,
-                is_foreground=False,
-                controls=_scan_controls(handle) if handle in wanted else None,
-                handle=handle,
-            )
+        window = WindowView(
+            title=info.title,
+            class_name=info.class_name,
+            auto_id=_window_auto_id(handle),
+            z_order=z_order,
+            is_foreground=False,
+            handle=handle,
         )
+        if handle in wanted:
+            control_ids = _state_control_ids(window, state_table) if state_table else None
+            window = replace(window, controls=_scan_controls(handle, control_ids))
+        windows.append(window)
     foreground = 0
     try:
         import win32gui
@@ -612,7 +630,7 @@ def detect(
     ):
         if output is not None:
             output(f"  reading controls of {result.window.title!r}")
-        observation = observe(process, scan_handles=[result.window.handle])
+        observation = observe(process, scan_handles=[result.window.handle], state_table=table)
         result = match(observation, table)
         # Re-enumerating may have made a modal's automation id readable when
         # the first pass could not, so look once more before answering.

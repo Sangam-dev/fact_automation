@@ -8,6 +8,7 @@ tested without a Windows session.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from desktop.state.states import StateTable
 from desktop.types import Rect, UIACandidate, WindowInfo
 from desktop.uia.uia import UIAInspection
 from execution.actions.engine import PlanResult
+from execution.actions import engine
 from execution.verification.confirmation import CONFIRMED, ConfirmationResult
 from execution.workflows import automation_runner
 from execution.workflows.automation_runner import (
@@ -234,6 +236,7 @@ def go(
         executor.screen = screen
     saver = saver or Saver()
     clear = clear or ClearForm()
+    options.setdefault("checkpoint_seconds", 0)
     run = run_automation(
         NAME,
         dict(values if values is not None else VALUES),
@@ -1082,9 +1085,10 @@ class SlowScreen(Screen):
         return StateMatch(state_id=self.state if self.calls <= self.after else self.final)
 
 
-def slow_runner(registered, screen: SlowScreen, slept: list[float], **options: Any):
+def slow_runner(registered, screen: SlowScreen, slept: list[float], monkeypatch):
     """Run only as far as step 2's checkpoint, with the real waiting logic."""
     automations, progress = registered
+    monkeypatch.setattr(automation_runner, "time", SimpleNamespace(monotonic=lambda: sum(slept)))
 
     def execute(steps: list, values: dict, **call_options: Any) -> PlanResult:
         before_step = call_options["before_step"]
@@ -1106,7 +1110,6 @@ def slow_runner(registered, screen: SlowScreen, slept: list[float], **options: A
         clear_form=lambda *a, **k: True,
         output=lambda line: None,
         sleep=slept.append,
-        **options,
     )
 
 
@@ -1118,20 +1121,20 @@ def test_a_plan_carries_its_own_screen_wait(registered) -> None:
     assert registry.load(NAME, automations).wait_seconds == 45.0
 
 
-def test_a_screen_slower_than_three_seconds_is_still_waited_for(registered) -> None:
+def test_a_screen_slower_than_three_seconds_is_still_waited_for(registered, monkeypatch) -> None:
     # Twenty polls at the 0.3s interval is 6.3s: twice the old fixed wait, well
     # inside the plan's own default. This is the Login-window case.
-    run = slow_runner(registered, SlowScreen(after=20), [])
+    run = slow_runner(registered, SlowScreen(after=20), [], monkeypatch)
 
     assert run.status == SAVED, run.message
 
 
-def test_the_plan_wait_is_the_budget_a_checkpoint_gets(registered) -> None:
+def test_the_plan_wait_is_the_budget_a_checkpoint_gets(registered, monkeypatch) -> None:
     automations, _progress = registered
     registry.save(Automation.model_validate(payload(wait_seconds=2)), automations)
     slept: list[float] = []
 
-    run = slow_runner(registered, SlowScreen(after=50), slept)
+    run = slow_runner(registered, SlowScreen(after=50), slept, monkeypatch)
 
     assert run.status == FAILED
     assert "04_view" in run.message
@@ -1142,7 +1145,7 @@ def test_the_plan_wait_is_the_budget_a_checkpoint_gets(registered) -> None:
 def test_the_checkpoint_waits_for_a_slow_screen() -> None:
     calls = {"n": 0}
 
-    def detector() -> StateMatch:
+    def detector(_budget: float) -> StateMatch:
         calls["n"] += 1
         # The form finishes drawing a moment after the click that opened it.
         return StateMatch(state_id="04_view" if calls["n"] < 3 else "05_add")
@@ -1158,6 +1161,116 @@ def test_the_checkpoint_waits_for_a_slow_screen() -> None:
     )
     assert match.state_id == "05_add"
     assert calls["n"] == 3
+
+
+def test_checkpoint_budget_includes_slow_reads(monkeypatch) -> None:
+    elapsed = 0.0
+    budgets = []
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    def read(budget: float) -> StateMatch:
+        budgets.append(budget)
+        sleep(min(0.7, budget))
+        return StateMatch(state_id="04_view")
+
+    monkeypatch.setattr(automation_runner, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    result = automation_runner._wait_for_state(
+        read, "05_add", seconds=1.5, interval=0.2, sleep=sleep
+    )
+    assert result.state_id == "04_view"
+    assert budgets == pytest.approx([1.5, 0.6])
+    assert elapsed == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("next_state", ["05_add", "unexpected"])
+@pytest.mark.parametrize("foreground_start", [False, True])
+def test_click_handoff_uses_next_checkpoint_window(
+    roots, monkeypatch, next_state, foreground_start,
+) -> None:
+    automations, progress = roots
+    script = {
+        "id": "run-filler",
+        "action": "run",
+        "script": "execution/scripts/form_filler_1.py",
+        "checkpoint": {"state": "05_add", "resume": "restart"},
+    }
+    registry.save(
+        Automation.model_validate(payload(steps=[STEPS[0], script, STEPS[1]], save={"mode": "steps"})),
+        automations,
+    )
+    rect = Rect(0, 0, 200, 200)
+    windows = [
+        WindowInfo(
+            handle=i, title=f"FACT {i}", process_name="FACTERPNG.exe",
+            class_name="FACTForm", rect=rect, client_rect=rect, dpi=96,
+        )
+        for i in (1, 2)
+    ]
+    state = "04_view"
+    clicked = []
+    inspected = []
+    attached = []
+    script_calls = []
+
+    def detect():
+        window = windows[bool(clicked)]
+        return StateMatch(
+            state_id=state,
+            window=WindowView(
+                title=window.title, class_name=window.class_name, auto_id="40200",
+                z_order=0, is_foreground=True, handle=window.handle,
+            ),
+        )
+
+    def attach(_config, **kwargs):
+        attached.append(kwargs)
+        return windows[bool(clicked)]
+
+    def inspect(window):
+        inspected.append(window.handle)
+        candidate = UIACandidate(
+            candidate_id="b", name="&Add" if window.handle == 1 else "Lines",
+            control_type="Button", automation_id="", class_name="",
+            rect=Rect(10, 20, 100, 40), value="", enabled=True,
+        )
+        return UIAInspection(window=window, candidates=(candidate,), _controls={})
+
+    def click(_x, _y, target, **kwargs):
+        nonlocal state
+        clicked.append(target.handle)
+        state = next_state
+
+    def run_script(command, **_kwargs):
+        script_calls.append(command)
+        return False, ""
+
+    monkeypatch.setattr(automation_runner, "window_for", lambda match: windows[match.window.handle - 1])
+    monkeypatch.setattr(automation_runner, "is_foreground", lambda _handle: True)
+    if foreground_start:
+        monkeypatch.setattr(automation_runner, "attach_fact", attach)
+        monkeypatch.setattr(automation_runner, "keep_windows_pinned", lambda _process: None)
+    monkeypatch.setattr(engine, "click_checked", click)
+    monkeypatch.setattr(engine, "run_script", run_script)
+    run = run_automation(
+        NAME, VALUES, automations_root=automations, progress_root=progress,
+        table=table("04_view", "05_add"), detector=detect, attach=attach, inspect=inspect,
+        checkpoint_seconds=0, output=lambda _line: None,
+    )
+    if next_state == "05_add":
+        assert run.status == COMPLETED, run.message
+        assert clicked == [1, 2]
+        assert len(script_calls) == 1
+        assert inspected == [1, 2, 2]  # only the final click gets a post-action refresh
+        assert len(attached) == (1 if foreground_start else 2)
+    else:
+        assert run.status == FAILED, run.message
+        assert clicked == [1]
+        assert script_calls == []
+        assert inspected == [1]
+        assert len(attached) == (0 if foreground_start else 1)
 
 
 def test_a_stop_leaves_the_cursor_where_it_was(registered) -> None:

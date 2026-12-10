@@ -248,7 +248,7 @@ def test_visible_modal_above_foreground_form_decides_the_state(monkeypatch) -> N
     )
     base = observation(dialog, form)
 
-    def fake_observe(process, *, scan_handles=()):
+    def fake_observe(process, *, scan_handles=(), state_table=None):
         if 202 in scan_handles:
             return Observation(process=process, windows=(dialog_with_controls, form))
         return base
@@ -273,7 +273,7 @@ def test_generic_message_box_is_scanned_for_its_specific_state(monkeypatch) -> N
     )
     reads = {"controls": 0}
 
-    def fake_observe(process, *, scan_handles=()):
+    def fake_observe(process, *, scan_handles=(), state_table=None):
         if 202 in scan_handles:
             reads["controls"] += 1
             return Observation(process=process, windows=(dialog_with_controls,))
@@ -311,7 +311,7 @@ def test_an_unreadable_message_box_still_reports_the_generic_state(
         handle=202,
     )
 
-    def fake_observe(process, *, scan_handles=()):
+    def fake_observe(process, *, scan_handles=(), state_table=None):
         # The read never exposes controls, however many times it is tried.
         return Observation(process=process, windows=(dialog,))
 
@@ -366,7 +366,7 @@ def test_a_visible_modal_is_read_before_the_form_behind_it(monkeypatch) -> None:
     )
     scanned: list[int] = []
 
-    def fake_observe(process, *, scan_handles=()):
+    def fake_observe(process, *, scan_handles=(), state_table=None):
         scanned.extend(scan_handles)
         if 202 in scan_handles:
             return Observation(
@@ -399,7 +399,7 @@ def test_modal_behind_foreground_form_does_not_override_it(monkeypatch) -> None:
     )
     base = observation(form, dialog)
 
-    def fake_observe(process, *, scan_handles=()):
+    def fake_observe(process, *, scan_handles=(), state_table=None):
         if 202 in scan_handles:
             return Observation(process=process, windows=(form, dialog_with_controls))
         return base
@@ -429,6 +429,34 @@ def test_a_window_without_controls_scans_as_a_known_state_when_identity_is_enoug
         table(),
     )
     assert result.state_id == "03_entry"
+
+
+def test_id_filter_includes_forbidden_controls_and_keeps_named_rules_on_full_scan() -> None:
+    target = window("Sale Order Add", "40200", controls=None)
+    states = table()
+    assert recognizer._state_control_ids(target, states) == frozenset(
+        {"cbogst", "peclass", "peowner", "hledadd", "btnpause"}
+    )
+    states.get("05_add").match.forbid.append(ControlNeed(name="Unavailable"))
+    assert recognizer._state_control_ids(target, states) is None
+
+
+def test_state_scan_only_wraps_controls_used_by_the_rules() -> None:
+    from types import SimpleNamespace
+
+    from desktop.uia.uia import _inspection_controls
+
+    elements = [SimpleNamespace(automation_id=id_) for id_ in (" cboGST ", "unrelated", "HledAdd")]
+    wrapped = []
+    root = SimpleNamespace(
+        element_info=SimpleNamespace(descendants=lambda: elements),
+        backend=SimpleNamespace(generic_wrapper_class=lambda info: wrapped.append(info) or info),
+    )
+    spec = SimpleNamespace(wrapper_object=lambda: root)
+    ids = frozenset({"cbogst", "hledadd"})
+    assert _inspection_controls(spec, ids, limit=800) == [elements[0], elements[2]]
+    assert wrapped == [elements[0], elements[2]]
+    assert _inspection_controls(spec, ids, limit=2) == elements
 
 
 # ------------------------------------------------------------------- the table --
