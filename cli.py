@@ -565,6 +565,7 @@ def run_automation_command(
     from_screen: bool = False,
     overlay: bool = True,
     env_path: str | None = None,
+    api_job: Sequence[str] | None = None,
 ) -> int:
     """Run one saved automation, starting from the screen FACT is showing."""
     from ai.providers.gemini import GeminiClient, GeminiError
@@ -585,6 +586,32 @@ def run_automation_command(
     from core.automation.registry import load as load_automation
 
     load_env(env_path)
+
+    posting_options = {}
+    if api_job is not None:
+        from api.jobs import FACT_AUTOMATION_03, JobStore
+
+        if name != FACT_AUTOMATION_03 or not restart or not from_screen:
+            print("ERROR: API posting requires Workflow 03 with --restart and --from-screen")
+            return 2
+        api_run_id, db_path = api_job
+        store = JobStore(db_path)
+
+        def record_save_click(step_id: str) -> None:
+            if step_id == "08-click-save-close":
+                store.record_save_milestone(api_run_id)
+
+        def record_print_window(step_id: str, state_id: str) -> None:
+            if step_id == "12-click-cancel" and state_id == "print_window":
+                store.record_save_milestone(api_run_id, confirmed=True)
+
+        posting_options = {
+            "allowed_start_states": frozenset({"01_login", "02_welcome", "03_entry", "04_view"}),
+            "use_recovery_rules": False,
+            "before_click": record_save_click,
+            "on_checkpoint": record_print_window,
+            "progress_root": Path(values_path).parent,
+        }
 
     # The name is checked first: a typo there is the likelier mistake, and the
     # message names the automations that do exist.
@@ -665,6 +692,7 @@ def run_automation_command(
                 name, controller=controller
             ),
             output=say,
+            **posting_options,
         )
         say()
         say(f"Outcome: {run.status} ({name})")
@@ -1337,6 +1365,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     automation_run.add_argument("--no-overlay", action="store_true")
+    automation_run.add_argument("--api-job", nargs=2, help=argparse.SUPPRESS)
 
     automation_register = automation_sub.add_parser(
         "register",
@@ -1503,6 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
                 from_screen=args.from_screen,
                 overlay=not args.no_overlay,
                 env_path=env_path,
+                api_job=args.api_job,
             )
         if sub == "register":
             return run_register(
@@ -1549,6 +1579,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import signal
+
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     setup_logging(
         level=os.getenv("LOG_LEVEL", "INFO"),
         console=os.getenv("LOG_CONSOLE", "0") == "1",

@@ -1273,6 +1273,88 @@ def test_click_handoff_uses_next_checkpoint_window(
         assert len(attached) == (0 if foreground_start else 1)
 
 
+@pytest.mark.parametrize("initial_state", ["05_add", "confirm_save", "print_window"])
+def test_posting_jobs_do_not_start_on_an_existing_order(registered, initial_state) -> None:
+    run, executor, _saver, _clear = go(
+        registered,
+        screen=Screen(initial_state),
+        states=("04_view", "05_add", "confirm_save", "print_window"),
+        restart=True,
+        from_screen=True,
+        allowed_start_states=frozenset({"04_view"}),
+    )
+
+    assert run.status == BLOCKED
+    assert initial_state in run.message
+    assert not executor.called
+
+
+def test_posting_hooks_fire_before_save_and_before_print_cleanup(roots, monkeypatch) -> None:
+    automations, progress = roots
+    steps = [
+        ("open", "&Add", "04_view"),
+        ("save", "Save & Close", "05_add"),
+        ("cancel-print", "Cancel", "print_window"),
+    ]
+    registry.save(
+        Automation.model_validate(payload(
+            steps=[
+                {"id": step_id, "action": "click", "button": button,
+                 "checkpoint": {"state": state, "resume": "replay"}}
+                for step_id, button, state in steps
+            ],
+            save={"mode": "steps"},
+        )),
+        automations,
+    )
+    state_index = 0
+    markers = []
+    rect = Rect(0, 0, 200, 200)
+    window = WindowInfo(1, "FACT", "FACTERPNG.exe", "FACTForm", rect, rect, 96)
+
+    def detect():
+        return StateMatch(
+            state_id=steps[state_index][2],
+            window=WindowView(title=window.title, class_name=window.class_name, handle=1),
+        )
+
+    def inspect(_window):
+        return UIAInspection(window, (
+            UIACandidate(
+                candidate_id="button", name=steps[state_index][1], control_type="Button",
+                automation_id="", class_name="", rect=Rect(10, 20, 100, 40),
+                value="", enabled=True,
+            ),
+        ), {})
+
+    def click(*_args, **_kwargs):
+        nonlocal state_index
+        step_id = steps[state_index][0]
+        markers.append(f"click:{step_id}")
+        if step_id == "cancel-print":
+            raise engine.InputError("Cancel became unavailable")
+        state_index += 1
+
+    monkeypatch.setattr(automation_runner, "window_for", lambda _match: window)
+    monkeypatch.setattr(engine, "click_checked", click)
+    run = run_automation(
+        NAME, VALUES, automations_root=automations, progress_root=progress,
+        table=table(*(step[2] for step in steps)), detector=detect,
+        attach=lambda *_args, **_kwargs: window, inspect=inspect,
+        clear_form=ClearForm(), checkpoint_seconds=0, output=lambda _line: None,
+        sleep=lambda _seconds: None, allowed_start_states=frozenset({"04_view"}),
+        before_click=lambda step_id: markers.append(f"before:{step_id}"),
+        on_checkpoint=lambda step_id, state: markers.append(f"seen:{step_id}:{state}"),
+    )
+
+    assert run.status == FAILED
+    assert markers == [
+        "seen:open:04_view", "before:open", "click:open",
+        "seen:save:05_add", "before:save", "click:save",
+        "seen:cancel-print:print_window", "before:cancel-print", "click:cancel-print",
+    ]
+
+
 def test_a_stop_leaves_the_cursor_where_it_was(registered) -> None:
     _automations, progress_root = registered
     run, _executor, saver, _clear = go(registered, executor=Executor(abort_at=3))

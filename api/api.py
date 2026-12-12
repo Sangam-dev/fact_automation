@@ -5,18 +5,24 @@ from __future__ import annotations
 import hmac
 import os
 import uuid
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 
 from core.config import load_env
-from .jobs import JobStore, SubmissionCooldown
+from .jobs import (
+    FACT_AUTOMATION_03 as FACT_AUTOMATION_03,
+    REVIEW_REQUIRED_STATUSES,
+    IdempotencyConflict,
+    JobStore,
+    SubmissionCooldown,
+)
 from .schemas import Data_model
 
 
 SALES_ORDER_AUTOMATION = "fact_automation_01"
-FACT_AUTOMATION_03 = "fact_automation_03"
 
 
 class RunAccepted(BaseModel):
@@ -25,6 +31,11 @@ class RunAccepted(BaseModel):
     status: str
     created_at: str
     message: str
+
+
+class SalesOrderRun(RunAccepted):
+    order_id: str
+    queue_paused: bool
 
 
 class RunStatus(BaseModel):
@@ -37,6 +48,10 @@ class RunStatus(BaseModel):
     finished_at: str | None = None
     exit_code: int | None = None
     message: str
+    order_id: str | None = None
+    queue_paused: bool
+    save_started_at: str | None = None
+    save_confirmed_at: str | None = None
 
 
 def create_app(
@@ -126,20 +141,58 @@ def create_app(
 
     @app.post(
         "/api/v1/sales-orders/fact-automation-03",
-        response_model=RunAccepted,
+        response_model=SalesOrderRun,
         status_code=status.HTTP_202_ACCEPTED,
         dependencies=[Depends(require_api_key)],
         responses={
+            200: {"model": SalesOrderRun, "description": "This order already succeeded."},
             401: {"description": "Missing or invalid API key."},
-            429: {"description": "A request was accepted within the last 10 seconds."},
+            409: {"description": "FACT review required or order ID conflict."},
             503: {"description": "API key authentication is not configured."},
         },
     )
     def submit_sales_order_with_fact_automation_03(
-        payload: Data_model, request: Request
-    ) -> RunAccepted:
-        """Queue a sales order for the fact_automation_03 workflow."""
-        return enqueue_sales_order(payload, request, FACT_AUTOMATION_03)
+        payload: Data_model,
+        request: Request,
+        response: Response,
+        order_id: Annotated[
+            str, Header(alias="Idempotency-Key", min_length=1, max_length=256, pattern=r"^\S+$")
+        ],
+        review_confirmed: Annotated[
+            Literal["true", "false"] | None, Header(alias="X-FACT-Review-Confirmed")
+        ] = None,
+    ) -> SalesOrderRun:
+        """Submit a website order or retry its latest failed or reviewed attempt."""
+        store: JobStore = request.app.state.job_store
+        try:
+            record = store.submit_order(
+                order_id,
+                payload.model_dump(mode="json"),
+                review_confirmed=review_confirmed == "true",
+            )
+        except IdempotencyConflict as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "order_id_conflict", "order_id": order_id, "message": str(exc)},
+            ) from exc
+
+        result = SalesOrderRun(
+            order_id=order_id,
+            run_id=record.run_id,
+            automation_id=record.automation_id,
+            status=record.status,
+            created_at=record.created_at,
+            message=record.message,
+            queue_paused=store.queue_state()[0],
+        )
+        if record.status == "succeeded":
+            response.status_code = status.HTTP_200_OK
+        elif record.status in REVIEW_REQUIRED_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "review_required", **result.model_dump(mode="json")},
+            )
+        return result
 
     @app.get(
         "/api/v1/runs/{run_id}",
@@ -173,6 +226,10 @@ def create_app(
             finished_at=record.finished_at,
             exit_code=record.exit_code,
             message=record.message,
+            order_id=record.order_id,
+            queue_paused=store.queue_state()[0],
+            save_started_at=record.save_started_at,
+            save_confirmed_at=record.save_confirmed_at,
         )
 
     return app

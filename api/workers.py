@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -20,25 +21,26 @@ from pathlib import Path
 from core.config import project_root
 from core.state.run_lock import RunLock, RunLockError
 
-from .jobs import ClaimedRun, JobStore
+from .jobs import FACT_AUTOMATION_03, ClaimedRun, JobStore
 from .recovery import check_live_recovery_state
 from .schemas import Data_model
 
 
 SALES_ORDER_AUTOMATION = "fact_automation_01"
-FACT_AUTOMATION_03 = "fact_automation_03"
 API_AUTOMATIONS = frozenset({SALES_ORDER_AUTOMATION, FACT_AUTOMATION_03})
 _WORKER_LOCK = project_root() / "data" / "state" / "api-worker.lock"
-_OUTCOME_PATTERN = re.compile(r"Outcome:\s+([a-z_]+)\s+\(")
+_OUTCOME_PATTERN = re.compile(r"^Outcome: ([a-z_]+) \([^\r\n]+\)$", re.MULTILINE)
 
 
-def _result_status(exit_code: int, log_path: Path) -> tuple[str, str]:
+def _result_status(
+    exit_code: int, log_path: Path, *, posting_workflow: bool = False
+) -> tuple[str, str]:
     try:
         output = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         output = ""
-    match = _OUTCOME_PATTERN.search(output)
-    outcome = match.group(1) if match else ""
+    matches = _OUTCOME_PATTERN.findall(output)
+    outcome = matches[-1] if matches else ""
 
     if outcome == "saved" and exit_code == 0:
         return "succeeded", "Automation completed and FACT confirmed the save."
@@ -55,12 +57,16 @@ def _result_status(exit_code: int, log_path: Path) -> tuple[str, str]:
         return "stopped", "Automation was stopped. Review FACT before starting another run."
     if outcome == "failed":
         return "failed", "Automation failed. Review FACT and the local run log."
+    if posting_workflow:
+        if exit_code != 0:
+            return "failed", "Automation process failed. Review the local run log."
+        return "needs_review", "Automation ended without a clear result. Check FACT before retrying."
     if exit_code == 0:
         return "succeeded", "Automation process completed successfully."
     return "needs_review", "Automation ended without a clear result. Check FACT before retrying."
 
 
-def _execute_run(claimed: ClaimedRun, store: JobStore, worker_id: str) -> None:
+def _execute_run(claimed: ClaimedRun, store: JobStore) -> None:
     record = claimed.record
     if record.automation_id not in API_AUTOMATIONS:
         store.complete_run(
@@ -86,8 +92,6 @@ def _execute_run(claimed: ClaimedRun, store: JobStore, worker_id: str) -> None:
             encoding="utf-8",
         )
 
-        # Each accepted API request is a fresh attempt. The website owns the
-        # posted/success decision, so stale local progress must not suppress it.
         command = [
             sys.executable,
             str(project_root() / "cli.py"),
@@ -99,6 +103,9 @@ def _execute_run(claimed: ClaimedRun, store: JobStore, worker_id: str) -> None:
             "--restart",
             "--from-screen",
         ]
+        posting_workflow = record.automation_id == FACT_AUTOMATION_03
+        if posting_workflow:
+            command.extend(["--api-job", record.run_id, str(store.db_path.resolve())])
         with log_path.open("w", encoding="utf-8", errors="replace") as log_file:
             process = subprocess.Popen(
                 command,
@@ -108,12 +115,11 @@ def _execute_run(claimed: ClaimedRun, store: JobStore, worker_id: str) -> None:
                 stderr=subprocess.STDOUT,
             )
             process_started = True
-            while process.poll() is None:
-                store.heartbeat(worker_id)
-                time.sleep(1)
-            exit_code = int(process.returncode or 0)
+            exit_code = process.wait()
 
-        result_status, message = _result_status(exit_code, log_path)
+        result_status, message = _result_status(
+            exit_code, log_path, posting_workflow=posting_workflow
+        )
         store.complete_run(
             record.run_id,
             status=result_status,
@@ -223,12 +229,9 @@ def run_worker(*, poll_interval: float = 1.0) -> int:
     try:
         interrupted = store.mark_interrupted_runs_for_review()
         if interrupted:
-            store.pause_queue(
-                "A worker interruption needs review before queued jobs can continue."
-            )
             print(
-                f"Marked {interrupted} interrupted API run(s) for review; "
-                "the queue is paused and they will not be retried automatically."
+                f"Recovered {interrupted} interrupted API run(s). "
+                "The queue is paused for FACT recovery."
             )
         print("FACT API worker is online; waiting for sales-order jobs.")
         while True:
@@ -244,24 +247,22 @@ def run_worker(*, poll_interval: float = 1.0) -> int:
                 time.sleep(poll_interval)
                 continue
             print(f"Running API job {claimed.record.run_id}.")
-            _execute_run(claimed, store, worker_id)
+            _execute_run(claimed, store)
             record = store.get_run(claimed.record.run_id)
             if record is not None:
                 print(f"Job {record.run_id}: {record.status} ({record.message})")
-                if record.status != "succeeded":
-                    store.pause_queue(
-                        f"Job {record.run_id} ended as {record.status}; "
-                        "inspect FACT before resuming the queue."
-                    )
-                    print("The queue is paused. Pending jobs will not start automatically.")
+            if store.queue_state()[0]:
+                print("The queue is paused. Pending jobs will wait for FACT recovery.")
     except KeyboardInterrupt:
         print("FACT API worker stopped; any queue pause remains persisted.")
         return 0
     finally:
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=2.0)
-        store.clear_heartbeat(worker_id)
-        lock.release()
+        try:
+            store.clear_heartbeat(worker_id)
+        finally:
+            lock.release()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -279,4 +280,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     raise SystemExit(main())

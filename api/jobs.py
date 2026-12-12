@@ -18,6 +18,8 @@ from core.config import project_root
 
 
 SUBMISSION_COOLDOWN_SECONDS = 10
+FACT_AUTOMATION_03 = "fact_automation_03"
+REVIEW_REQUIRED_STATUSES = frozenset({"blocked", "stopped", "needs_review"})
 
 
 TERMINAL_STATUSES = {
@@ -53,6 +55,9 @@ class RunRecord:
     exit_code: int | None
     message: str
     log_path: str | None
+    order_id: str | None
+    save_started_at: str | None
+    save_confirmed_at: str | None
 
 
 @dataclass(frozen=True)
@@ -66,14 +71,29 @@ class JobStore:
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path else project_root() / "data" / "api_runs.sqlite3"
+        self._initialized = False
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.db_path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA foreign_keys = ON")
+        if not self._initialized:
+            try:
+                with connection:
+                    self._initialize(connection)
+            except BaseException:
+                connection.close()
+                raise
+            self._initialized = True
+        return connection
+
+    @staticmethod
+    def _initialize(connection: sqlite3.Connection) -> None:
         connection.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS automation_runs (
                 run_id TEXT PRIMARY KEY,
                 automation_id TEXT NOT NULL,
@@ -91,6 +111,10 @@ class JobStore:
             );
             CREATE INDEX IF NOT EXISTS automation_runs_status_created
                 ON automation_runs(status, created_at);
+            CREATE TABLE IF NOT EXISTS sales_orders (
+                order_id TEXT PRIMARY KEY NOT NULL,
+                latest_run_id TEXT NOT NULL UNIQUE REFERENCES automation_runs(run_id)
+            );
             CREATE TABLE IF NOT EXISTS api_worker_heartbeats (
                 worker_id TEXT PRIMARY KEY,
                 last_seen TEXT NOT NULL
@@ -104,7 +128,19 @@ class JobStore:
                 VALUES (1, 0, '');
             """
         )
-        return connection
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(automation_runs)")}
+        if "order_id" not in columns:
+            connection.execute(
+                """ALTER TABLE automation_runs ADD COLUMN order_id TEXT
+                   REFERENCES sales_orders(order_id) DEFERRABLE INITIALLY DEFERRED"""
+            )
+        if "save_started_at" not in columns:
+            connection.execute("ALTER TABLE automation_runs ADD COLUMN save_started_at TEXT")
+        if "save_confirmed_at" not in columns:
+            connection.execute("ALTER TABLE automation_runs ADD COLUMN save_confirmed_at TEXT")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS automation_runs_order_id ON automation_runs(order_id)"
+        )
 
     @contextmanager
     def _session(self) -> Iterator[sqlite3.Connection]:
@@ -132,7 +168,44 @@ class JobStore:
             exit_code=row["exit_code"],
             message=row["message"],
             log_path=row["log_path"],
+            order_id=row["order_id"],
+            save_started_at=row["save_started_at"],
+            save_confirmed_at=row["save_confirmed_at"],
         )
+
+    @staticmethod
+    def _serialize(payload: dict[str, Any]) -> tuple[str, str]:
+        payload_json = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        return payload_json, hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+
+    def _insert_run(
+        self,
+        connection: sqlite3.Connection,
+        automation_id: str,
+        payload_json: str,
+        payload_hash: str,
+        *,
+        idempotency_key: str,
+        order_id: str | None = None,
+    ) -> RunRecord:
+        run_id = str(uuid.uuid4())
+        now = self._now()
+        connection.execute(
+            """INSERT INTO automation_runs (
+                   run_id, automation_id, status, payload_json, payload_sha256,
+                   idempotency_key, order_id, created_at, updated_at, message
+               ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                run_id, automation_id, payload_json, payload_hash, idempotency_key,
+                order_id, now, now, "Waiting for the desktop automation worker.",
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM automation_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return self._record(row)
 
     def create_run(
         self,
@@ -140,23 +213,18 @@ class JobStore:
         payload: dict[str, Any],
         idempotency_key: str,
     ) -> tuple[RunRecord, bool]:
-        """Create a queued job, or return the prior job for a repeated request key."""
-        payload_json = json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
-        payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
-        run_id = str(uuid.uuid4())
-
+        """Create a legacy queued job, applying the per-workflow cooldown."""
+        payload_json, payload_hash = self._serialize(payload)
         with self._session() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            now = self._now()
-            now_dt = datetime.fromisoformat(now)
             latest = connection.execute(
-                "SELECT created_at FROM automation_runs ORDER BY created_at DESC LIMIT 1"
+                """SELECT created_at FROM automation_runs WHERE automation_id = ?
+                   ORDER BY created_at DESC LIMIT 1""",
+                (automation_id,),
             ).fetchone()
             if latest is not None:
                 latest_dt = datetime.fromisoformat(latest["created_at"])
-                elapsed = (now_dt - latest_dt).total_seconds()
+                elapsed = (datetime.fromisoformat(self._now()) - latest_dt).total_seconds()
                 remaining = SUBMISSION_COOLDOWN_SECONDS - elapsed
                 if remaining > 0:
                     raise SubmissionCooldown(math.ceil(remaining))
@@ -172,26 +240,49 @@ class JobStore:
                     )
                 return self._record(existing), False
 
-            connection.execute(
-                """INSERT INTO automation_runs (
-                       run_id, automation_id, status, payload_json, payload_sha256,
-                       idempotency_key, created_at, updated_at, message
-                   ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
-                (
-                    run_id,
-                    automation_id,
-                    payload_json,
-                    payload_hash,
-                    idempotency_key,
-                    now,
-                    now,
-                    "Waiting for the desktop automation worker.",
-                ),
-            )
-            row = connection.execute(
-                "SELECT * FROM automation_runs WHERE run_id = ?", (run_id,)
+            return self._insert_run(
+                connection, automation_id, payload_json, payload_hash,
+                idempotency_key=idempotency_key,
+            ), True
+
+    def submit_order(
+        self,
+        order_id: str,
+        payload: dict[str, Any],
+        *,
+        review_confirmed: bool = False,
+    ) -> RunRecord:
+        """Return the current attempt or atomically queue an authorized new one."""
+        payload_json, payload_hash = self._serialize(payload)
+        with self._session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            latest = connection.execute(
+                """SELECT run.* FROM sales_orders AS orders
+                   JOIN automation_runs AS run ON run.run_id = orders.latest_run_id
+                   WHERE orders.order_id = ?""",
+                (order_id,),
             ).fetchone()
-            return self._record(row), True
+            if latest is not None:
+                if latest["payload_sha256"] != payload_hash:
+                    raise IdempotencyConflict(
+                        "This order ID was already used with a different payload."
+                    )
+                can_retry = latest["status"] == "failed" or (
+                    latest["status"] in REVIEW_REQUIRED_STATUSES and review_confirmed
+                )
+                if not can_retry:
+                    return self._record(latest)
+
+            record = self._insert_run(
+                connection, FACT_AUTOMATION_03, payload_json, payload_hash,
+                idempotency_key=str(uuid.uuid4()), order_id=order_id,
+            )
+            connection.execute(
+                """INSERT INTO sales_orders (order_id, latest_run_id) VALUES (?, ?)
+                   ON CONFLICT(order_id) DO UPDATE SET latest_run_id = excluded.latest_run_id""",
+                (order_id, record.run_id),
+            )
+            return record
 
     def get_run(self, run_id: str) -> RunRecord | None:
         with self._session() as connection:
@@ -211,10 +302,14 @@ class JobStore:
     def pause_queue(self, reason: str) -> None:
         """Persist a queue pause so a worker restart cannot resume jobs silently."""
         with self._session() as connection:
-            connection.execute(
-                "UPDATE api_queue_control SET paused = 1, reason = ? WHERE singleton = 1",
-                (reason.strip() or "Queue paused for operator review.",),
-            )
+            self._pause(connection, reason)
+
+    @staticmethod
+    def _pause(connection: sqlite3.Connection, reason: str) -> None:
+        connection.execute(
+            "UPDATE api_queue_control SET paused = 1, reason = ? WHERE singleton = 1",
+            (reason.strip() or "Queue paused for operator review.",),
+        )
 
     def resume_queue(self) -> None:
         """Resume queue processing after the operator recovery check passes."""
@@ -255,6 +350,23 @@ class JobStore:
             ).fetchone()
             return ClaimedRun(self._record(claimed), claimed["payload_json"])
 
+    def record_save_milestone(self, run_id: str, *, confirmed: bool = False) -> None:
+        """Write a save milestone only while this posting attempt owns the run."""
+        if confirmed:
+            statement = """UPDATE automation_runs
+                           SET save_confirmed_at = COALESCE(save_confirmed_at, ?), updated_at = ?
+                           WHERE run_id = ? AND automation_id = ? AND status = 'running'
+                             AND save_started_at IS NOT NULL"""
+        else:
+            statement = """UPDATE automation_runs SET save_started_at = ?, updated_at = ?
+                           WHERE run_id = ? AND automation_id = ? AND status = 'running'
+                             AND save_started_at IS NULL"""
+        now = self._now()
+        with self._session() as connection:
+            result = connection.execute(statement, (now, now, run_id, FACT_AUTOMATION_03))
+            if result.rowcount != 1:
+                raise RuntimeError("The active posting attempt could not record its save milestone.")
+
     def complete_run(
         self,
         run_id: str,
@@ -268,6 +380,27 @@ class JobStore:
             raise ValueError(f"not a terminal run status: {status}")
         now = self._now()
         with self._session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record = connection.execute(
+                "SELECT * FROM automation_runs WHERE run_id = ? AND status = 'running'",
+                (run_id,),
+            ).fetchone()
+            if record is None:
+                return
+
+            pause_reason = ""
+            if record["automation_id"] == FACT_AUTOMATION_03:
+                if record["save_confirmed_at"]:
+                    if status != "succeeded" or exit_code != 0:
+                        pause_reason = f"Job {run_id} posted. Inspect FACT before resuming the queue."
+                        message = "FACT opened the expected print window. Desktop cleanup needs review."
+                    else:
+                        message = "FACT opened the expected print window after Save & Close."
+                    status = "succeeded"
+                elif record["save_started_at"] or status == "succeeded":
+                    status = "needs_review"
+                    message = "Save & Close could not be confirmed. Check FACT before retrying."
+
             connection.execute(
                 """UPDATE automation_runs
                    SET status = ?, payload_json = NULL, updated_at = ?,
@@ -275,6 +408,10 @@ class JobStore:
                    WHERE run_id = ? AND status = 'running'""",
                 (status, now, now, exit_code, message, log_path, run_id),
             )
+            if status != "succeeded":
+                pause_reason = f"Job {run_id} ended as {status}. Inspect FACT before resuming the queue."
+            if pause_reason:
+                self._pause(connection, pause_reason)
 
     def mark_interrupted_runs_for_review(self) -> int:
         """Never automatically replay a job left running by a worker crash."""
@@ -282,12 +419,19 @@ class JobStore:
         with self._session() as connection:
             result = connection.execute(
                 """UPDATE automation_runs
-                   SET status = 'needs_review', payload_json = NULL,
-                       updated_at = ?, finished_at = ?,
-                       message = 'Worker stopped during this run. Check FACT before retrying.'
+                   SET status = CASE WHEN save_confirmed_at IS NOT NULL
+                                     THEN 'succeeded' ELSE 'needs_review' END,
+                       payload_json = NULL, updated_at = ?, finished_at = ?,
+                       message = CASE WHEN save_confirmed_at IS NOT NULL
+                                      THEN 'FACT opened the expected print window. Desktop cleanup needs review.'
+                                      ELSE 'Worker stopped during this run. Check FACT before retrying.' END
                    WHERE status = 'running'""",
                 (now, now),
             )
+            if result.rowcount:
+                self._pause(
+                    connection, "A worker interruption needs review before queued jobs can continue."
+                )
             return result.rowcount
 
     def heartbeat(self, worker_id: str) -> None:
@@ -323,6 +467,8 @@ class JobStore:
 
 
 __all__ = [
+    "FACT_AUTOMATION_03",
+    "REVIEW_REQUIRED_STATUSES",
     "TERMINAL_STATUSES",
     "ClaimedRun",
     "IdempotencyConflict",

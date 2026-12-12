@@ -19,7 +19,7 @@ class Rows(BaseModel):
     product_code: str = Field(..., min_length=1, max_length=9)
     quantity: int = Field(..., ge=1)
     unitcode: Literal["BAG", "MT"]
-    rate: Decimal = Field(default=0, ge=0)
+    rate: Decimal = Field(default=Decimal(0), ge=0)
 
 
 class Data_model(BaseModel):
