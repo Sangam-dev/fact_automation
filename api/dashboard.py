@@ -27,40 +27,142 @@ from .desktop_services import (
 )
 
 
-BACKGROUND = "#071320"
-PANEL = "#0c2134"
-CONSOLE = "#081927"
-BORDER = "#254a64"
-TEXT = "#e5f6ff"
-MUTED = "#9ab9cd"
-ACCENT = "#57d9ff"
+BACKGROUND = "#060e19"
+HEADER = "#0a1625"
+PANEL = "#0f2033"
+CONSOLE = "#07121f"
+BORDER = "#294b65"
+TRACE = "#479cbb"
+TEXT = "#e6f5ff"
+MUTED = "#94b2c8"
+ACCENT = "#7be5ff"
+ACTIVE_SURFACE = "#173b53"
 AMBER = "#f2c376"
 RED = "#fb9a9a"
 
+MONO_FONT = ("Cascadia Mono", 10)
+WINDOW_OPACITY = 0.99
 
-class ServicePanel(tk.Frame):
-    def __init__(self, parent, name, process, start, on_url=None):
+
+def apply_native_titlebar(window: tk.Tk) -> None:
+    """Set the dashboard's Windows caption colors before the window is shown."""
+    if os.name != "nt":
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        set_attribute = ctypes.WinDLL("dwmapi").DwmSetWindowAttribute
+    except (OSError, AttributeError):
+        return
+    set_attribute.argtypes = (
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    )
+    set_attribute.restype = wintypes.LONG
+
+    def colorref(color: str) -> wintypes.DWORD:
+        red, green, blue = (channel >> 8 for channel in window.winfo_rgb(color))
+        return wintypes.DWORD(red | (green << 8) | (blue << 16))
+
+    window.update_idletasks()
+    frame = int(window.wm_frame(), 0)
+    attributes = (
+        (20, wintypes.BOOL(True)),  # DWMWA_USE_IMMERSIVE_DARK_MODE
+        (35, colorref(HEADER)),     # DWMWA_CAPTION_COLOR
+        (36, colorref(TEXT)),       # DWMWA_TEXT_COLOR
+    )
+    for attribute, value in attributes:
+        set_attribute(frame, attribute, ctypes.byref(value), ctypes.sizeof(value))
+
+
+def panel_icon(parent, kind):
+    icon = tk.Canvas(
+        parent, width=34, height=34, bg=PANEL, highlightthickness=0, borderwidth=0,
+    )
+    icon.create_polygon(
+        0, 0, 26, 0, 33, 7, 33, 33, 7, 33, 0, 26,
+        fill="#102c40", outline=TRACE,
+    )
+    strokes = {
+        "api": ((8, 12, 14, 17, 8, 22), (17, 22, 26, 22)),
+        "worker": ((8, 10, 26, 10, 26, 21, 8, 21, 8, 10), (17, 21, 17, 26), (12, 26, 22, 26)),
+        "ngrok": ((7, 19, 14, 12, 20, 12), (14, 22, 20, 22, 27, 15), (13, 20, 21, 14)),
+        "database": ((8, 14, 8, 24, 17, 27, 26, 24, 26, 14), (8, 19, 17, 22, 26, 19)),
+    }
+    for points in strokes[kind]:
+        icon.create_line(*points, fill=ACCENT, width=2, joinstyle=tk.ROUND)
+    if kind == "database":
+        icon.create_oval(8, 8, 26, 16, outline=ACCENT, width=2)
+    return icon
+
+
+class StatusBadge(tk.Frame):
+    def __init__(self, parent, text, *, pady=4):
+        super().__init__(parent, bg=CONSOLE, highlightbackground=BORDER, highlightthickness=1)
+        self.indicator = tk.Canvas(
+            self, width=12, height=12, bg=CONSOLE, highlightthickness=0, borderwidth=0,
+        )
+        self.indicator.pack(side="left", padx=(7, 4))
+        self.light = self.indicator.create_polygon(6, 1, 11, 6, 6, 11, 1, 6, fill=MUTED)
+        self.label = ttk.Label(self, text=text, style="Badge.TLabel")
+        self.label.pack(side="left", padx=(0, 8), pady=pady)
+
+    def set_status(self, text, color):
+        self.indicator.itemconfigure(self.light, fill=color)
+        self.label.configure(text=text, foreground=color)
+
+
+class DashboardPanel(tk.Frame):
+    def __init__(self, parent):
         super().__init__(parent, background=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        trim = tk.Canvas(self, height=6, bg=PANEL, borderwidth=0, highlightthickness=0)
+        trim.pack(fill="x")
+        trim.bind("<Configure>", self._draw_trim)
+
+    @staticmethod
+    def _draw_trim(event):
+        canvas = event.widget
+        width = event.width
+        if width < 95:
+            return
+        canvas.delete("all")
+        canvas.create_line(0, 1, 34, 1, 39, 5, 59, 5, fill=ACCENT, width=2)
+        canvas.create_line(width - 47, 5, width - 22, 5, width - 17, 1, width, 1, fill=TRACE)
+
+
+class ServicePanel(DashboardPanel):
+    def __init__(self, parent, name, process, start, on_url=None, *, icon="api"):
+        super().__init__(parent)
         self.process = process
         self.on_url = on_url
         self._line = ""
         self.stop_at = 0.0
 
-        header = ttk.Frame(self, style="Panel.TFrame", padding=(13, 11))
+        header = ttk.Frame(self, style="Panel.TFrame", padding=(13, 8, 13, 11))
         header.pack(fill="x")
-        ttk.Label(header, text=name, style="PanelTitle.TLabel").pack(side="left")
-        self.state = ttk.Label(header, text="Stopped", style="Panel.TLabel")
-        self.state.pack(side="left", padx=11)
-        self.stop_button = ttk.Button(header, text="Stop", command=self.stop, width=7)
+        panel_icon(header, icon).pack(side="left", padx=(0, 9))
+        identity = ttk.Frame(header, style="Panel.TFrame")
+        identity.pack(side="left")
+        ttk.Label(identity, text=name, style="PanelTitle.TLabel").pack(anchor="w")
+        self.state = StatusBadge(identity, "Stopped", pady=1)
+        self.state.pack(anchor="w", pady=(2, 0))
+        self.stop_button = ttk.Button(
+            header, text="Stop", command=self.stop, width=5, style="Compact.TButton",
+        )
         self.stop_button.pack(side="right")
-        self.start_button = ttk.Button(header, text="Start", command=start, width=7)
+        self.start_button = ttk.Button(
+            header, text="Start", command=start, width=5, style="Compact.TButton",
+        )
         self.start_button.pack(side="right", padx=(0, 6))
 
-        frame = tk.Frame(self, background=CONSOLE)
+        frame = tk.Frame(self, background=CONSOLE, highlightbackground=BORDER, highlightthickness=1)
         frame.pack(fill="both", expand=True, padx=12)
+        tk.Frame(frame, bg=TRACE, width=2).pack(side="left", fill="y")
         self.output = tk.Text(
-            frame, bg=CONSOLE, fg=TEXT, font=("Cascadia Mono", 10),
-            selectbackground="#24506d", borderwidth=0, highlightthickness=0,
+            frame, bg=CONSOLE, fg=TEXT, font=MONO_FONT,
+            selectbackground=ACTIVE_SURFACE, selectforeground=TEXT,
+            borderwidth=0, highlightthickness=0,
             padx=10, pady=8, wrap="word", height=6, width=30, state="disabled",
         )
         scrollbar = ttk.Scrollbar(frame, command=self.output.yview)
@@ -73,7 +175,8 @@ class ServicePanel(tk.Frame):
 
         controls = ttk.Frame(self, style="Panel.TFrame", padding=(12, 9))
         controls.pack(fill="x")
-        self.input = ttk.Entry(controls, font=("Cascadia Mono", 10))
+        ttk.Label(controls, text="›", style="Prompt.TLabel").pack(side="left", padx=(0, 7))
+        self.input = ttk.Entry(controls, font=MONO_FONT)
         self.input.pack(side="left", fill="x", expand=True)
         self.input.bind("<Return>", self.send)
         self.send_button = ttk.Button(controls, text="Send", command=self.send, width=7)
@@ -86,7 +189,7 @@ class ServicePanel(tk.Frame):
         return "break"
 
     def set_state(self, label, color=MUTED):
-        self.state.configure(text=label, foreground=color)
+        self.state.set_status(label, color)
         self.start_button.configure(state="disabled" if self.process.active else "normal")
         self.stop_button.configure(
             state="normal" if self.process.active and not self.process.stopping else "disabled"
@@ -189,26 +292,31 @@ class ServicePanel(tk.Frame):
             self.set_state("Still running", AMBER)
 
 
-class QueuePanel(tk.Frame):
+class QueuePanel(DashboardPanel):
     def __init__(self, parent):
-        super().__init__(parent, background=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        super().__init__(parent)
         self.tables = {"Orders": [], "Runs": []}
         self.rows = {}
         self.selected = {}
 
-        header = ttk.Frame(self, style="Panel.TFrame", padding=(13, 11))
+        header = ttk.Frame(self, style="Panel.TFrame", padding=(13, 8, 13, 11))
         header.pack(fill="x")
-        ttk.Label(header, text="Database", style="PanelTitle.TLabel").pack(side="left")
-        self.label = ttk.Label(header, style="Panel.TLabel")
-        self.label.pack(side="left", padx=11)
+        panel_icon(header, "database").pack(side="left", padx=(0, 9))
+        identity = ttk.Frame(header, style="Panel.TFrame")
+        identity.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Label(identity, text="Database", style="PanelTitle.TLabel").pack(anchor="w")
+        self.label = ttk.Label(identity, style="Panel.TLabel")
+        self.label.pack(anchor="w", pady=(4, 2))
         self.tab = tk.StringVar(value="Orders")
-        for name in ("Runs", "Orders"):
+        tabs = tk.Frame(header, bg=BORDER, padx=1, pady=1)
+        tabs.pack(side="right")
+        for name in ("Orders", "Runs"):
             ttk.Radiobutton(
-                header, text=name, value=name, variable=self.tab, style="Tab.TRadiobutton",
+                tabs, text=name, value=name, variable=self.tab, style="Tab.TRadiobutton", width=7,
                 command=self.show,
-            ).pack(side="right", padx=(4, 0))
+            ).pack(side="left")
 
-        frame = ttk.Frame(self, style="Panel.TFrame")
+        frame = tk.Frame(self, bg=CONSOLE, highlightbackground=BORDER, highlightthickness=1)
         frame.pack(fill="both", expand=True, padx=12)
         self.tree = ttk.Treeview(
             frame, columns=("order", "state", "run", "updated"), show="headings",
@@ -229,6 +337,7 @@ class QueuePanel(tk.Frame):
             ("needs_review", AMBER), ("stopped", AMBER), ("blocked", AMBER), ("failed", RED),
         ):
             self.tree.tag_configure(tag, foreground=color)
+        self.tree.tag_configure("alternate", background="#0c1a29")
         self.tree.bind("<<TreeviewSelect>>", self._selection)
 
         details = ttk.Frame(self, style="Panel.TFrame", padding=(12, 8))
@@ -258,15 +367,16 @@ class QueuePanel(tk.Frame):
         current = self.tree.get_children()
         if current:
             self.tree.delete(*current)
-        for run_id, record in self.rows.items():
+        for index, (run_id, record) in enumerate(self.rows.items()):
             timestamp = record["updated_at"]
             try:
                 updated = datetime.fromisoformat(timestamp).astimezone().strftime("%b %d %H:%M")
             except (ValueError, TypeError):
                 updated = timestamp or ""
             status = record["status"]
+            tags = (status, "alternate") if index % 2 else (status,)
             self.tree.insert(
-                "", "end", iid=run_id, tags=(status,),
+                "", "end", iid=run_id, tags=tags,
                 values=(record["order_id"] or "—", status.replace("_", " "), run_id[:12], updated),
             )
         selected = self.selected.get(state)
@@ -306,13 +416,24 @@ class Dashboard:
 
         window.title("FACT Automation")
         window.configure(background=BACKGROUND)
+        window.attributes("-alpha", WINDOW_OPACITY)
         width = min(1320, max(900, window.winfo_screenwidth() - 120))
         height = min(850, max(660, window.winfo_screenheight() - 110))
         window.geometry(f"{width}x{height}")
         window.minsize(860, 620)
         window.protocol("WM_DELETE_WINDOW", self.close)
-        header = ttk.Frame(window, padding=(21, 15, 21, 10))
+
+        tk.Frame(window, bg=TRACE, height=2).pack(fill="x")
+        header = ttk.Frame(window, style="Header.TFrame", padding=(23, 13, 23, 9))
         header.pack(fill="x")
+        mark = tk.Canvas(header, width=46, height=46, bg=HEADER, highlightthickness=0, borderwidth=0)
+        mark.pack(side="left", padx=(0, 13))
+        mark.create_polygon(
+            23, 2, 42, 12, 42, 34, 23, 44, 4, 34, 4, 12,
+            fill=ACTIVE_SURFACE, outline=ACCENT, width=2,
+        )
+        mark.create_oval(14, 14, 32, 32, outline=TRACE, width=2)
+        mark.create_polygon(23, 17, 29, 23, 23, 29, 17, 23, fill=ACCENT)
         ttk.Label(header, text="FACT Automation", style="Title.TLabel").pack(side="left")
         ttk.Button(header, text="Stop all", command=self.stop_all).pack(side="right")
         ttk.Button(header, text="Start all", command=self.start_all, style="Primary.TButton").pack(
@@ -322,16 +443,19 @@ class Dashboard:
             side="right", padx=12
         )
 
-        status = ttk.Frame(window, padding=(22, 0, 22, 12))
+        status = ttk.Frame(window, style="Header.TFrame", padding=(23, 0, 23, 12))
         status.pack(fill="x")
-        self.queue_status = ttk.Label(status, text="Queue offline", style="Muted.TLabel")
+        self.queue_status = StatusBadge(status, "Queue offline")
         self.queue_status.pack(side="left")
-        self.tunnel_url = ttk.Entry(status, textvariable=self.url, state="readonly", width=42)
+        self.tunnel_url = ttk.Entry(
+            status, textvariable=self.url, state="readonly", width=42, font=MONO_FONT,
+        )
         self.tunnel_url.pack(side="right", padx=(8, 0))
         self.copy_url = ttk.Button(status, text="Copy tunnel URL", command=self._copy_url, state="disabled")
         self.copy_url.pack(side="right")
 
-        grid = ttk.Frame(window, padding=(18, 0, 18, 13))
+        tk.Frame(window, bg=BORDER, height=1).pack(fill="x")
+        grid = ttk.Frame(window, padding=(17, 10, 17, 12))
         grid.pack(fill="both", expand=True)
         for index in (0, 1):
             grid.columnconfigure(index, weight=1, uniform="columns")
@@ -342,12 +466,14 @@ class Dashboard:
             panel = ServicePanel(
                 grid, title, ServiceConsole(self.root), lambda key=name: self.start_service(key),
                 on_url=self._set_url if name == "ngrok" else None,
+                icon=name,
             )
-            panel.grid(row=row, column=column, sticky="nsew", padx=5, pady=5)
+            panel.grid(row=row, column=column, sticky="nsew", padx=6, pady=6)
             self.controls[name] = panel
         self.database = QueuePanel(grid)
-        self.database.grid(row=1, column=1, sticky="nsew", padx=5, pady=5)
+        self.database.grid(row=1, column=1, sticky="nsew", padx=6, pady=6)
 
+        apply_native_titlebar(window)
         self.refresh()
         self.tick()
         if autostart:
@@ -357,29 +483,63 @@ class Dashboard:
         style = ttk.Style(self.window)
         style.theme_use("clam")
         style.configure(".", font=("Segoe UI", 10), background=BACKGROUND, foreground=TEXT)
-        style.configure("Title.TLabel", font=("Segoe UI Semibold", 24))
-        style.configure("Muted.TLabel", foreground=MUTED)
+        style.configure("Header.TFrame", background=HEADER)
+        style.configure("Title.TLabel", background=HEADER, font=("Segoe UI Semibold", 24))
         style.configure("Panel.TFrame", background=PANEL)
         style.configure("Panel.TLabel", background=PANEL, foreground=MUTED)
         style.configure("PanelTitle.TLabel", background=PANEL, font=("Segoe UI Semibold", 13))
-        style.configure("TButton", background=PANEL, bordercolor=BORDER, padding=(9, 5))
-        style.map("TButton", background=[("active", "#173954")], foreground=[("disabled", "#7395ab")])
-        style.configure("Primary.TButton", background=ACCENT, foreground=BACKGROUND, bordercolor=ACCENT)
-        style.map("Primary.TButton", background=[("active", "#92e9ff")])
-        style.configure("TEntry", fieldbackground=CONSOLE, bordercolor=BORDER, padding=5)
-        style.map("TEntry", fieldbackground=[("readonly", CONSOLE), ("disabled", CONSOLE)])
+        style.configure("Badge.TLabel", background=CONSOLE, foreground=MUTED, font=MONO_FONT)
+        style.configure("Prompt.TLabel", background=PANEL, foreground=ACCENT, font=("Cascadia Mono", 14))
         style.configure(
-            "Tab.TRadiobutton", background=CONSOLE, bordercolor=BORDER, padding=(9, 5),
-            indicatorrelief="flat", indicatormargin=0,
+            "TButton", background=PANEL, bordercolor=BORDER, lightcolor=PANEL,
+            darkcolor=PANEL, focuscolor=ACCENT, padding=(10, 5),
         )
-        style.map("Tab.TRadiobutton", foreground=[("selected", ACCENT)])
+        style.map(
+            "TButton", background=[("pressed", "#1c4a63"), ("active", ACTIVE_SURFACE)],
+            foreground=[("disabled", "#68869e")],
+            bordercolor=[("focus", ACCENT), ("active", TRACE)],
+        )
+        style.configure("Compact.TButton", padding=(6, 4))
+        style.configure(
+            "Primary.TButton", background=ACCENT, foreground=BACKGROUND, bordercolor=ACCENT,
+            lightcolor=ACCENT, darkcolor=ACCENT, focuscolor=BACKGROUND, padding=(14, 6),
+        )
+        style.map(
+            "Primary.TButton",
+            background=[("pressed", "#55c6e4"), ("active", "#b2efff")],
+            bordercolor=[("focus", "#b2efff"), ("active", "#b2efff")],
+        )
+        style.configure("TCheckbutton", background=HEADER, foreground=MUTED, focuscolor=ACCENT)
+        style.map("TCheckbutton", background=[("active", HEADER)], foreground=[("active", TEXT)])
+        style.configure(
+            "TEntry", fieldbackground=CONSOLE, bordercolor=BORDER, lightcolor=CONSOLE,
+            darkcolor=CONSOLE, insertcolor=ACCENT, padding=6,
+        )
+        style.map("TEntry", fieldbackground=[("readonly", CONSOLE), ("disabled", CONSOLE)])
+        style.layout("Tab.TRadiobutton", style.layout("TButton"))
+        style.configure(
+            "Tab.TRadiobutton", background=CONSOLE, bordercolor=CONSOLE, lightcolor=CONSOLE,
+            darkcolor=CONSOLE, focuscolor=ACCENT, padding=(6, 5),
+        )
+        style.map(
+            "Tab.TRadiobutton", background=[("selected", ACTIVE_SURFACE), ("active", PANEL)],
+            foreground=[("selected", ACCENT), ("active", TEXT)],
+            bordercolor=[("focus", ACCENT), ("selected", TRACE)],
+        )
         style.configure(
             "Queue.Treeview", background=CONSOLE, fieldbackground=CONSOLE,
-            borderwidth=0, rowheight=27,
+            borderwidth=0, rowheight=29, font=MONO_FONT,
         )
-        style.configure("Queue.Treeview.Heading", background="#15344b", foreground=TEXT, padding=6)
-        style.map("Queue.Treeview", background=[("selected", "#1c435a")], foreground=[("selected", TEXT)])
-        style.configure("Vertical.TScrollbar", background=BORDER, troughcolor=CONSOLE, bordercolor=CONSOLE)
+        style.configure(
+            "Queue.Treeview.Heading", background="#10293c", foreground=TEXT, bordercolor=BORDER,
+            lightcolor="#10293c", darkcolor="#10293c", font=("Segoe UI Semibold", 10), padding=6,
+        )
+        style.map("Queue.Treeview", background=[("selected", ACTIVE_SURFACE)], foreground=[("selected", TEXT)])
+        style.configure(
+            "Vertical.TScrollbar", background=BORDER, troughcolor=CONSOLE, bordercolor=CONSOLE,
+            lightcolor=BORDER, darkcolor=BORDER, arrowcolor=MUTED,
+        )
+        style.map("Vertical.TScrollbar", background=[("active", TRACE)])
 
     def _set_awake(self):
         try:
@@ -480,7 +640,7 @@ class Dashboard:
                 text, color = "Worker offline", AMBER
             else:
                 text, color = "Queue offline", MUTED
-            self.queue_status.configure(text=text, foreground=color)
+            self.queue_status.set_status(text, color)
             self.window.after(1000, self.refresh)
 
         if self.tunnel_deadline is not None:
@@ -509,7 +669,9 @@ def main():
     args = parser.parse_args()
     load_env()
     window = tk.Tk()
+    window.withdraw()
     Dashboard(window, autostart=not args.idle)
+    window.deiconify()
     window.mainloop()
 
 

@@ -15,7 +15,7 @@ from api.schemas import Data_model
 
 
 POSTING_URL = "/api/v1/sales-orders/fact-automation-03"
-ORDER_HEADERS = {"Idempotency-Key": "ORDER-123"}
+ORDER_HEADERS = {"X-Idempotency-Key": "ORDER-123"}
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PAYLOAD = json.loads(
     (PROJECT_ROOT / "data" / "data.json").read_text(encoding="utf-8")
@@ -89,11 +89,6 @@ def test_sales_order_is_validated_and_queued(tmp_path):
     assert record is not None
     assert record.status == "queued"
 
-    status_response = client.get(f"/api/v1/runs/{accepted['run_id']}")
-    assert status_response.status_code == 202
-    assert status_response.json()["status"] == "queued"
-    assert status_response.json()["run_id"] == accepted["run_id"]
-
 
 def test_fact_automation_03_sales_order_is_validated_and_queued(tmp_path):
     client, store = make_client(tmp_path)
@@ -109,7 +104,52 @@ def test_fact_automation_03_sales_order_is_validated_and_queued(tmp_path):
     record = store.get_run(accepted["run_id"])
     assert record is not None
     assert record.automation_id == FACT_AUTOMATION_03
-    assert record.order_id == ORDER_HEADERS["Idempotency-Key"]
+    assert record.order_id == ORDER_HEADERS["X-Idempotency-Key"]
+
+
+def test_sales_order_status_follows_the_latest_attempt(tmp_path):
+    client, store = make_client(tmp_path)
+    url = "/api/v1/sales-orders/status"
+    order_id = "WEB/ORDER+123#4"
+    params = {"order_id": order_id}
+    headers = {"X-Idempotency-Key": order_id}
+
+    assert client.get(url, params=params, headers={"X-API-Key": "wrong-key"}).status_code == 401
+    assert client.get(url, params=params).status_code == 404
+    first = client.post(POSTING_URL, json=PAYLOAD, headers=headers)
+    first_id = first.json()["run_id"]
+    queued = client.get(url, params=params)
+    assert queued.status_code == 202
+    assert queued.json()["order_id"] == order_id
+    assert queued.json()["run_id"] == first_id
+    assert queued.json()["status"] == "queued"
+
+    assert store.claim_next().record.run_id == first_id
+    running = client.get(url, params=params)
+    assert running.status_code == 202
+    assert running.json()["status"] == "running"
+    store.complete_run(first_id, status="failed", exit_code=1, message="Failed.", log_path=None)
+    failed = client.get(url, params=params)
+    assert failed.status_code == 409
+    assert failed.json()["status"] == "failed"
+    assert failed.json()["run_id"] == first_id
+    assert client.get(url, params=params).json()["run_id"] == first_id
+
+    retry = client.post(POSTING_URL, json=PAYLOAD, headers=headers)
+    retry_id = retry.json()["run_id"]
+    assert retry_id != first_id
+    assert client.get(url, params=params).json()["run_id"] == retry_id
+    store.resume_queue()
+    assert store.claim_next().record.run_id == retry_id
+    store.record_save_milestone(retry_id)
+    store.record_save_milestone(retry_id, confirmed=True)
+    store.complete_run(retry_id, status="succeeded", exit_code=0, message="Saved.", log_path=None)
+
+    success = client.get(url, params=params)
+    assert success.status_code == 200
+    assert success.json()["status"] == "succeeded"
+    assert success.json()["run_id"] == retry_id
+    assert success.json()["save_confirmed_at"] is not None
 
 
 def test_posting_order_id_is_required_and_deduplicates_without_a_cooldown(tmp_path):
@@ -117,7 +157,7 @@ def test_posting_order_id_is_required_and_deduplicates_without_a_cooldown(tmp_pa
     assert client.post(POSTING_URL, json=PAYLOAD).status_code == 422
     first = client.post(POSTING_URL, json=PAYLOAD, headers=ORDER_HEADERS)
     duplicate = client.post(POSTING_URL, json=PAYLOAD, headers=ORDER_HEADERS)
-    second = client.post(POSTING_URL, json=PAYLOAD, headers={"Idempotency-Key": "ORDER-124"})
+    second = client.post(POSTING_URL, json=PAYLOAD, headers={"X-Idempotency-Key": "ORDER-124"})
 
     assert first.status_code == duplicate.status_code == second.status_code == 202
     run_id = first.json()["run_id"]
@@ -158,7 +198,7 @@ def test_posting_retry_looks_up_the_failed_run_by_order_id(tmp_path):
     assert new_run_id != failed_run_id
     assert retry.json()["queue_paused"]
     assert store.get_run(failed_run_id).status == "failed"
-    assert store.get_run(new_run_id).order_id == ORDER_HEADERS["Idempotency-Key"]
+    assert store.get_run(new_run_id).order_id == ORDER_HEADERS["X-Idempotency-Key"]
     repeated = client.post(POSTING_URL, json=PAYLOAD, headers=ORDER_HEADERS)
     assert repeated.json()["run_id"] == new_run_id
 
@@ -168,7 +208,7 @@ def test_posting_openapi_lists_only_the_current_retry_headers(tmp_path):
     parameters = client.get("/openapi.json").json()["paths"][POSTING_URL]["post"]["parameters"]
     headers = {parameter["name"]: parameter["required"] for parameter in parameters}
 
-    assert headers == {"Idempotency-Key": True, "X-FACT-Review-Confirmed": False}
+    assert headers == {"X-Idempotency-Key": True, "X-FACT-Review-Confirmed": False}
 
 
 @pytest.mark.parametrize("outcome,save_started,expected_status", [
@@ -274,28 +314,17 @@ def test_post_save_failures_and_worker_restarts_use_durable_evidence(
         store.record_save_milestone(active.run_id)
 
 
-def test_status_returns_200_only_after_successful_completion(tmp_path):
+def test_run_id_status_route_has_been_removed(tmp_path):
     client, store = make_client(tmp_path)
     record, _ = store.create_run(SALES_ORDER_AUTOMATION, PAYLOAD, "status-success")
-    assert store.claim_next() is not None
-    store.complete_run(
-        record.run_id,
-        status="succeeded",
-        exit_code=0,
-        message="All declared workflow steps completed.",
-        log_path=None,
-    )
 
-    response = client.get(f"/api/v1/runs/{record.run_id}")
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "succeeded"
-    assert response.json()["message"] == "All declared workflow steps completed."
+    assert client.get(f"/api/v1/runs/{record.run_id}").status_code == 404
+    assert "/api/v1/runs/{run_id}" not in client.get("/openapi.json").json()["paths"]
 
 
 def test_status_uses_non_success_http_code_for_terminal_failure(tmp_path):
     client, store = make_client(tmp_path)
-    record, _ = store.create_run(SALES_ORDER_AUTOMATION, PAYLOAD, "status-blocked")
+    record = store.submit_order("ORDER-BLOCKED", PAYLOAD)
     assert store.claim_next() is not None
     store.complete_run(
         record.run_id,
@@ -305,7 +334,7 @@ def test_status_uses_non_success_http_code_for_terminal_failure(tmp_path):
         log_path=None,
     )
 
-    response = client.get(f"/api/v1/runs/{record.run_id}")
+    response = client.get("/api/v1/sales-orders/status", params={"order_id": record.order_id})
 
     assert response.status_code == 409
     assert response.json()["status"] == "blocked"

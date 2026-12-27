@@ -149,7 +149,7 @@
     {
       "id": "10-click-yes",
       "action": "click",
-      "button": "Yes",
+      "button": "btnNo2",
       "args": [],
       "optional": false,
       "per_row": false,

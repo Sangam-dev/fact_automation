@@ -245,6 +245,17 @@ class JobStore:
                 idempotency_key=idempotency_key,
             ), True
 
+    @staticmethod
+    def _latest_order_run_row(
+        connection: sqlite3.Connection, order_id: str
+    ) -> sqlite3.Row | None:
+        return connection.execute(
+            """SELECT run.* FROM sales_orders AS orders
+               JOIN automation_runs AS run ON run.run_id = orders.latest_run_id
+               WHERE orders.order_id = ?""",
+            (order_id,),
+        ).fetchone()
+
     def submit_order(
         self,
         order_id: str,
@@ -256,12 +267,7 @@ class JobStore:
         payload_json, payload_hash = self._serialize(payload)
         with self._session() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            latest = connection.execute(
-                """SELECT run.* FROM sales_orders AS orders
-                   JOIN automation_runs AS run ON run.run_id = orders.latest_run_id
-                   WHERE orders.order_id = ?""",
-                (order_id,),
-            ).fetchone()
+            latest = self._latest_order_run_row(connection, order_id)
             if latest is not None:
                 if latest["payload_sha256"] != payload_hash:
                     raise IdempotencyConflict(
@@ -283,6 +289,11 @@ class JobStore:
                 (order_id, record.run_id),
             )
             return record
+
+    def get_latest_order_run(self, order_id: str) -> RunRecord | None:
+        with self._session() as connection:
+            row = self._latest_order_run_row(connection, order_id)
+        return self._record(row) if row is not None else None
 
     def get_run(self, run_id: str) -> RunRecord | None:
         with self._session() as connection:

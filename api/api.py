@@ -7,7 +7,7 @@ import os
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 
@@ -48,7 +48,7 @@ class RunStatus(BaseModel):
     finished_at: str | None = None
     exit_code: int | None = None
     message: str
-    order_id: str | None = None
+    order_id: str
     queue_paused: bool
     save_started_at: str | None = None
     save_confirmed_at: str | None = None
@@ -156,7 +156,7 @@ def create_app(
         request: Request,
         response: Response,
         order_id: Annotated[
-            str, Header(alias="Idempotency-Key", min_length=1, max_length=256, pattern=r"^\S+$")
+            str, Header(alias="X-Idempotency-Key", min_length=1, max_length=256, pattern=r"^\S+$")
         ],
         review_confirmed: Annotated[
             Literal["true", "false"] | None, Header(alias="X-FACT-Review-Confirmed")
@@ -195,23 +195,30 @@ def create_app(
         return result
 
     @app.get(
-        "/api/v1/runs/{run_id}",
+        "/api/v1/sales-orders/status",
         response_model=RunStatus,
         dependencies=[Depends(require_api_key)],
         responses={
-            202: {"description": "The automation is queued or running."},
+            202: {"model": RunStatus, "description": "The automation is queued or running."},
             401: {"description": "Missing or invalid API key."},
+            404: {"description": "Order not found."},
+            409: {"model": RunStatus, "description": "The automation ended without success."},
             503: {"description": "API key authentication is not configured."},
-            409: {"description": "The automation ended without success."},
         },
     )
-    def get_run(run_id: str, request: Request, response: Response) -> RunStatus:
+    def get_sales_order_status(
+        request: Request,
+        response: Response,
+        order_id: Annotated[str, Query(min_length=1, max_length=256, pattern=r"^\S+$")],
+    ) -> RunStatus:
+        """Return the latest automation attempt for a website order ID."""
         store: JobStore = request.app.state.job_store
-        record = store.get_run(run_id)
+        record = store.get_latest_order_run(order_id)
         if record is None:
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Run not found."
+                status_code=status.HTTP_404_NOT_FOUND, detail="Order not found."
             )
+
         if record.status in {"queued", "running"}:
             response.status_code = status.HTTP_202_ACCEPTED
         elif record.status != "succeeded":
@@ -226,7 +233,7 @@ def create_app(
             finished_at=record.finished_at,
             exit_code=record.exit_code,
             message=record.message,
-            order_id=record.order_id,
+            order_id=order_id,
             queue_paused=store.queue_state()[0],
             save_started_at=record.save_started_at,
             save_confirmed_at=record.save_confirmed_at,

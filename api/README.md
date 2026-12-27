@@ -71,8 +71,8 @@ can see a live worker. Interactive API documentation is at
 ## Submit a sales order
 
 Use `POST /api/v1/sales-orders/fact-automation-03` to post a sales order.
-Pass the website's stable order ID in `Idempotency-Key` each time you send that
-order. The legacy `POST /api/v1/sales-orders` route still runs the fill-only
+Pass the website's stable order ID in `X-Idempotency-Key` each time you send
+that order. The legacy `POST /api/v1/sales-orders` route still runs the fill-only
 `fact_automation_01` workflow and has its own 10-second cooldown.
 
 The payload follows the Pydantic model in `api/schemas.py`. The API derives
@@ -83,7 +83,8 @@ document class is preserved.
 ```powershell
 $body = Get-Content -Raw data/data.json
 $apiKey = "<your FACT_API_KEY>"
-$headers = @{ "X-API-Key" = $apiKey; "Idempotency-Key" = "ORDER-123" }
+$orderId = "ORDER-123"
+$headers = @{ "X-API-Key" = $apiKey; "X-Idempotency-Key" = $orderId }
 Invoke-RestMethod -Method Post `
   -Uri http://127.0.0.1:8000/api/v1/sales-orders/fact-automation-03 `
   -Headers $headers `
@@ -95,28 +96,34 @@ For a new, queued, or running attempt, the endpoint returns `202` with its
 `run_id`. A previously successful order returns `200` with the same run.
 Distinct orders can be submitted immediately. Reusing an order ID with a
 different sales-order payload returns `409` with `detail.code = order_id_conflict`.
-Poll a run by ID with:
+Poll `GET /api/v1/sales-orders/status?order_id=ORDER-123` using the same order
+ID you sent in `X-Idempotency-Key`. The response includes the latest attempt's
+`run_id`, status, and save timestamps. The order ID stays the same across
+retries.
 
 ```powershell
+$encodedOrderId = [Uri]::EscapeDataString($orderId)
 Invoke-RestMethod -Method Get `
-  -Uri "http://127.0.0.1:8000/api/v1/runs/<run_id>" `
-  -Headers $headers
+  -Uri "http://127.0.0.1:8000/api/v1/sales-orders/status?order_id=$encodedOrderId" `
+  -Headers @{ "X-API-Key" = $apiKey }
 ```
+
+Status checks return `202` for queued or running attempts, `200` for success,
+`409` with the attempt status for unsuccessful runs, and `404` for unknown
+orders.
 
 ### Retry an order
 
 Use the same order ID and payload for each attempt. The server retains the
 attempt history and updates the order's latest run ID when it queues a retry.
-Existing runs remain available by run ID. Order IDs are recorded for
-submissions made through the updated posting route.
 
 | Latest run status | Website action |
 | --- | --- |
-| `queued`, `running`, `succeeded` | Use the existing run ID. |
+| `queued`, `running`, `succeeded` | Poll by order ID. |
 | `failed` | POST the same order ID and payload again. The API looks up the latest failed attempt and returns `202` with a new run ID. |
 | `needs_review`, `blocked`, `stopped` | The API returns `409` with `detail.code = review_required`. After the operator checks FACT and confirms it is safe to retry, POST the same order ID and payload with `X-FACT-Review-Confirmed: true`. |
 
-Use GET to poll a run. A POST with the same order ID starts another attempt
+Use GET to poll an order. A POST with the same order ID starts another attempt
 whenever the latest attempt is `failed`.
 
 The first request for a review-required order leaves the current run in place.
