@@ -7,8 +7,9 @@ both call. It owns the order that makes a resume safe, and nothing else:
    does not define (before any click);
 2. settle any *unfinished Save* first - a previous run that died between the
    click and the confirmation is a question for a person, not a retry;
-3. on a fresh start only, verify the exact known FACT 10-minute logout notice;
-   if progress exists, ask before clearing it and restarting from login;
+3. dismiss only the verified FACT What's New startup window, then verify login;
+   separately, verify the exact 10-minute logout notice and ask before clearing
+   recorded progress to restart from login;
 4. ask the recogniser what the app is showing now, and let
    :func:`core.automation.resume.plan_resume` choose the first step that is both
    safe from here and belongs here;
@@ -207,9 +208,20 @@ _IDLE_TIMEOUT_TEXT = (
     "click ok and log into fact erp.ng again",
 )
 
+_WHATS_NEW_STATE = "whats_new"
+_WHATS_NEW_TITLE = "FACT ERP.NG - What's New"
+_WHATS_NEW_WINDOW_ID = "frmWhatsNewFlash"
+_WHATS_NEW_WINDOW_CLASS = "WindowsForms10.Window.8.app.0.141b42a_r6_ad1"
+_WHATS_NEW_EXIT_ID = "btnExit"
+_WHATS_NEW_LOGIN_STATE = "01_login"
+
 
 class _IdleTimeoutRecoveryError(RuntimeError):
     """The timeout dialog could not be proven or safely dismissed."""
+
+
+class _WhatsNewRecoveryError(RuntimeError):
+    """The startup What's New window could not be safely dismissed."""
 
 
 class _IdleTimeoutRestartDeclined(RuntimeError):
@@ -364,6 +376,114 @@ def _dismiss_idle_timeout_dialog(
             "open behind it"
         )
     output(f"  timeout recovery confirmed: {recovered.message()}")
+    return recovered
+
+
+def _dismiss_whats_new_window(
+    screen: StateMatch,
+    *,
+    config: AgentConfig,
+    table: StateTable,
+    wait_seconds: float,
+    interval: float,
+    read_state: Callable[[float], StateMatch],
+    attach: Callable[..., WindowInfo],
+    inspect: Callable[[WindowInfo], UIAInspection],
+    sleep: Callable[[float], None],
+    output: Callable[[str], None],
+    controller: SafetyController | None,
+) -> StateMatch:
+    """Close only FACT's known startup What's New window and verify login."""
+    candidate_window = screen.window
+    if (
+        screen.state_id != _WHATS_NEW_STATE
+        or candidate_window is None
+        or not candidate_window.handle
+        or candidate_window.title.strip().casefold() != _WHATS_NEW_TITLE.casefold()
+        or candidate_window.auto_id.strip().casefold() != _WHATS_NEW_WINDOW_ID.casefold()
+        or candidate_window.class_name.strip().casefold()
+        != _WHATS_NEW_WINDOW_CLASS.casefold()
+    ):
+        raise _WhatsNewRecoveryError(
+            "the screen is not the recognized FACT What's New window"
+        )
+    if _WHATS_NEW_LOGIN_STATE not in table.ids():
+        raise _WhatsNewRecoveryError(
+            f"the state table has no {_WHATS_NEW_LOGIN_STATE!r} login state"
+        )
+
+    try:
+        window = attach(
+            config.app,
+            seconds=wait_seconds,
+            expected_state=_WHATS_NEW_STATE,
+            expected_handle=int(candidate_window.handle),
+        )
+        if (
+            window.process_name.casefold() != "facterpng.exe"
+            or window.title.strip().casefold() != _WHATS_NEW_TITLE.casefold()
+            or window.class_name.strip().casefold()
+            != _WHATS_NEW_WINDOW_CLASS.casefold()
+            or int(window.handle) != int(candidate_window.handle)
+        ):
+            raise _WhatsNewRecoveryError(
+                "the attached window no longer matches FACT's What's New window"
+            )
+        inspection = inspect(window)
+    except _WhatsNewRecoveryError:
+        raise
+    except (FactError, WindowError, UIAError) as exc:
+        raise _WhatsNewRecoveryError(
+            f"the startup window could not be safely inspected: {exc}"
+        ) from exc
+
+    exits = [
+        control
+        for control in inspection.candidates
+        if control.automation_id.strip().casefold() == _WHATS_NEW_EXIT_ID.casefold()
+        and control.control_type == "Edit"
+        and control.enabled
+        and control.name.strip() == "X"
+        and control.value.strip() == "X"
+    ]
+    if len(exits) != 1:
+        raise _WhatsNewRecoveryError(
+            "the startup window did not expose exactly one enabled btnExit Edit "
+            "named and valued X"
+        )
+    if controller is not None and not controller.check():
+        raise RunnerAborted("stopped before closing FACT's What's New window")
+
+    x, y = exits[0].rect.center
+    try:
+        click_checked(x, y, window, require_foreground=True)
+    except (InputError, WindowError) as exc:
+        raise _WhatsNewRecoveryError(
+            f"the verified startup X control was not clicked: {exc}"
+        ) from exc
+
+    output("  FACT What's New window confirmed; clicked its X control once")
+    try:
+        recovered = _wait_for_state(
+            read_state,
+            _WHATS_NEW_LOGIN_STATE,
+            seconds=wait_seconds,
+            interval=interval,
+            sleep=sleep,
+        )
+    except (FactError, WindowError, UIAError) as exc:
+        raise _WhatsNewRecoveryError(
+            f"the startup window was closed, but login could not be confirmed: {exc}"
+        ) from exc
+    if (
+        recovered.state_id != _WHATS_NEW_LOGIN_STATE
+        or _WHATS_NEW_STATE in recovered.stack
+    ):
+        raise _WhatsNewRecoveryError(
+            "the startup window was closed, but FACT did not return to the "
+            f"known login screen ({recovered.message()})"
+        )
+    output(f"  startup recovery confirmed: {recovered.message()}")
     return recovered
 
 
@@ -545,6 +665,42 @@ def run_automation(
     initial_read_started = time.monotonic()
     screen = detect_now()
     output(f"  initial screen recognition: {time.monotonic() - initial_read_started:.2f}s")
+    if screen.state_id == _WHATS_NEW_STATE:
+        if controller is not None and not controller.check():
+            return AutomationRun(
+                status=STOPPED,
+                automation=name,
+                message="stopped before closing FACT's What's New window",
+                progress=item,
+            )
+        try:
+            screen = _dismiss_whats_new_window(
+                screen,
+                config=config,
+                table=table,
+                wait_seconds=wait_seconds,
+                interval=checkpoint_interval,
+                read_state=read_state,
+                attach=attach,
+                inspect=inspect,
+                sleep=sleep,
+                output=output,
+                controller=controller,
+            )
+        except RunnerAborted as exc:
+            return AutomationRun(
+                status=STOPPED,
+                automation=name,
+                message=str(exc),
+                progress=item,
+            )
+        except _WhatsNewRecoveryError as exc:
+            return _blocked(
+                name,
+                f"FACT's startup What's New window was not safely recovered: {exc}",
+                progress=item,
+            )
+
     if _is_timeout_message_box_candidate(screen):
         has_recorded_progress = item.cursor > 0 or bool(item.completed)
         if controller is not None and not controller.check():

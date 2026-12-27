@@ -50,7 +50,14 @@ GENERIC_STATES = frozenset({CLOSED, STARTING, POPUP, UNKNOWN, LOADING})
 # dialog is visibly above it. These states must be resolved from the visible
 # window stack rather than masked by the owner's foreground status.
 MODAL_STATE_IDS = frozenset(
-    {"confirm_save", "user_action", "saved_message", "message_box", "print_window"}
+    {
+        "confirm_save",
+        "user_action",
+        "saved_message",
+        "message_box",
+        "print_window",
+        "whats_new",
+    }
 )
 
 

@@ -289,6 +289,104 @@ def test_starting_on_a_form_keeps_its_window_for_initial_attach(registered) -> N
     assert attached["expected_handle"] == 42
 
 
+@pytest.mark.parametrize("control_type", ["Edit", "Button"])
+def test_startup_whats_new_recovery_only_clicks_its_exact_x_control(
+    roots, monkeypatch, control_type: str
+) -> None:
+    automations, _progress = roots
+    registry.save(
+        Automation.model_validate(
+            payload(
+                steps=[
+                    {
+                        "id": "01-login",
+                        "action": "click",
+                        "button": "btnLogin",
+                        "checkpoint": {"state": "01_login", "resume": "replay"},
+                    }
+                ]
+            )
+        ),
+        automations,
+    )
+    popup = WindowInfo(
+        handle=42,
+        title="FACT ERP.NG - What's New",
+        process_name="FACTERPNG.exe",
+        class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+        rect=Rect(0, 0, 1000, 800),
+        client_rect=Rect(0, 0, 1000, 800),
+        dpi=96,
+    )
+    inspection = UIAInspection(
+        window=popup,
+        candidates=(
+            UIACandidate(
+                candidate_id="W1",
+                name="X",
+                control_type=control_type,
+                automation_id="btnExit",
+                class_name="",
+                rect=Rect(900, 0, 1000, 100),
+                value="X",
+                enabled=True,
+            ),
+        ),
+        _controls={},
+    )
+
+    class StartupScreen(Screen):
+        dismissed = False
+
+        def __call__(self) -> StateMatch:
+            if self.dismissed:
+                return StateMatch(
+                    state_id="01_login",
+                    window=WindowView(
+                        title="Welcome to FACT ERP.NG", handle=43
+                    ),
+                )
+            return StateMatch(
+                state_id="whats_new",
+                window=WindowView(
+                    title="FACT ERP.NG - What's New",
+                    class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+                    auto_id="frmWhatsNewFlash",
+                    handle=42,
+                ),
+            )
+
+    screen = StartupScreen("whats_new")
+    clicked = []
+
+    def click(x, y, owner, **kwargs):
+        clicked.append((x, y, owner, kwargs))
+        screen.dismissed = True
+
+    monkeypatch.setattr(automation_runner, "click_checked", click)
+    executor = Executor(screen, states=["01_login"])
+    run, _executor, _saver, _clear = go(
+        roots,
+        screen=screen,
+        executor=executor,
+        states=("01_login", "whats_new"),
+        allowed_start_states=frozenset(
+            {"01_login", "02_welcome", "03_entry", "04_view"}
+        ),
+        attach_fn=lambda _config, **_kwargs: popup,
+        inspect_fn=lambda _window: inspection,
+    )
+
+    if control_type == "Edit":
+        assert run.status == SAVED
+        assert clicked == [(950, 50, popup, {"require_foreground": True})]
+        assert executor.called
+    else:
+        assert run.status == BLOCKED
+        assert not clicked
+        assert not executor.called
+
+
 @pytest.mark.parametrize("exact_notice", [True, False])
 def test_idle_timeout_recovery_requires_exact_notice_and_login(
     roots, monkeypatch, exact_notice: bool

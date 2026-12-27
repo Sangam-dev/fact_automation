@@ -19,6 +19,24 @@
       "control_count": 61
     },
     {
+      "id": "whats_new",
+      "label": "FACT What's New",
+      "match": {
+        "auto_id": "frmWhatsNewFlash",
+        "class_name": "WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+        "title_is": "FACT ERP.NG - What's New",
+        "require": [
+          {
+            "auto_id": "btnExit"
+          }
+        ],
+        "forbid": []
+      },
+      "provisional": false,
+      "samples": 1,
+      "control_count": 1
+    },
+    {
       "id": "02_welcome",
       "label": "02_welcome",
       "match": {
