@@ -389,6 +389,10 @@ def run_automation(
     not_saved: bool = False,
     restart: bool = False,
     from_screen: bool = False,
+    allowed_start_states: frozenset[str] | None = None,
+    use_recovery_rules: bool = True,
+    before_click: Callable[[str], None] | None = None,
+    on_checkpoint: Callable[[str, str], None] | None = None,
     confirmation: SaveConfirmer | None = None,
     controller: SafetyController | None = None,
     screenshot_dir: str | Path | None = None,
@@ -451,7 +455,7 @@ def run_automation(
     # Rules only ever *help* a run get past a screen: a missing or broken rule
     # file stops the automation from being trusted, and is reported, not ignored.
     try:
-        rules: RuleTable | None = load_rules(name, automations_root)
+        rules: RuleTable | None = load_rules(name, automations_root) if use_recovery_rules else None
     except RuleError as exc:
         return _blocked(name, str(exc))
 
@@ -630,6 +634,12 @@ def run_automation(
         return _blocked(
             name,
             f"cannot start: {screen.message()}",
+            progress=item,
+        )
+    if allowed_start_states is not None and screen.state_id not in allowed_start_states:
+        return _blocked(
+            name,
+            f"Cannot start a new order from {screen.state_id!r}. Return FACT to the entry menu.",
             progress=item,
         )
     output(f"  screen: {screen.message()}")
@@ -942,6 +952,8 @@ def run_automation(
                 f"  checkpoint {expected}: ok ({spot}, "
                 f"{checkpoint_elapsed:.2f}s)"
             )
+            if on_checkpoint is not None:
+                on_checkpoint(record.id, expected)
             if isinstance(step, ScriptStep) and execute is execute_form_steps:
                 try:
                     return window_for(match)
@@ -1013,6 +1025,10 @@ def run_automation(
         offset: int,
         where: str = "",
     ) -> PlanResult:
+        def before_stage_click(position: int) -> None:
+            assert before_click is not None
+            before_click(steps[offset + position - 1].id)
+
         return execute(
             stage_steps,
             stage_values,
@@ -1034,6 +1050,7 @@ def run_automation(
             # script and the plan cannot disagree about the record.
             values_file=values_file,
             before_step=_checkpoint(offset, where) if stage_steps else None,
+            before_click=before_stage_click if before_click is not None else None,
             on_step=_record(offset) if stage_steps else None,
             reacquire=refresh if stage_steps else None,
             checkpoint_handoff=checkpoint_handoff,

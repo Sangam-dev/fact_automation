@@ -334,6 +334,7 @@ def execute_form_steps(
     job_id: str = "",
     script_cwd: str | Path | None = None,
     before_step: Callable[[int, FormStep], bool | UIAInspection | WindowInfo] | None = None,
+    before_click: Callable[[int], None] | None = None,
     on_step: Callable[[int, FormStep], None] | None = None,
     reacquire: Callable[[], tuple[WindowInfo, UIAInspection]] | None = None,
     checkpoint_handoff: bool = False,
@@ -750,6 +751,18 @@ def execute_form_steps(
             raise RunnerAborted(f"the run was paused after preparing step {index}")
         x, y = target.rect.center
         try:
+            if is_click and before_click is not None:
+                candidate = next(
+                    (
+                        item for item in inspection.candidates
+                        if item.candidate_id == target.candidate_id
+                    ),
+                    None,
+                )
+                if candidate is None or not candidate.enabled:
+                    raise InputError(f"the {label!r} control is unavailable or disabled")
+                _require_running(controller, f"stopped before clicking {label!r}")
+                before_click(index)
             if isinstance(step, DoubleClickStep):
                 double_click_checked(
                     x,
