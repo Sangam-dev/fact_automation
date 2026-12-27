@@ -68,6 +68,59 @@ myvenv/Scripts/python.exe -m pip install pytest httpx
 # Set GEMINI_API_KEY in the environment or in a local .env file.
 ```
 
+## Windows API and ngrok tunnel
+
+The desktop dashboard runs the local API and worker, then opens an ngrok tunnel
+for the client application. Install and configure ngrok once for the same Windows
+account that will launch the dashboard.
+
+In PowerShell, install ngrok with `winget`:
+
+```powershell
+winget install --id Ngrok.Ngrok --exact
+```
+
+Get an authtoken from the ngrok account that will own this tunnel, then configure
+and verify it:
+
+```powershell
+ngrok config add-authtoken YOUR_NGROK_AUTHTOKEN
+ngrok config check
+```
+
+Replace `YOUR_NGROK_AUTHTOKEN` with the token from the ngrok dashboard. If
+PowerShell cannot find `ngrok` after installation, open a new PowerShell window.
+If installing ngrok manually, put `ngrok.exe` on `PATH` or beside
+`start_fact_tunnel.bat` in the project root. The launcher searches those two
+locations. If `ngrok.exe` is beside the batch file, use these commands instead:
+
+```powershell
+.\ngrok.exe config add-authtoken YOUR_NGROK_AUTHTOKEN
+.\ngrok.exe config check
+```
+
+You can open ngrok's YAML configuration with `ngrok config edit`; you do not
+need to edit it just to set the authtoken. Never commit or share the ngrok
+authtoken.
+
+Before starting the API, create a project-root `.env` with a private API key:
+
+```text
+FACT_API_KEY=your-generated-secret
+```
+
+Generate a key with:
+
+```powershell
+.\myvenv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Double-click `start_fact_tunnel.bat`, then select **Start all** in the dashboard.
+Copy the HTTPS tunnel URL shown there into the client application; `/api/v1`
+requests must also send the same `FACT_API_KEY` in the `X-API-Key` header. The
+ngrok URL may change after a tunnel restart. See [`api/README.md`](api/README.md)
+for the API routes and request examples.
+
 ## Run
 
 ```bash
