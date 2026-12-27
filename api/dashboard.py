@@ -411,7 +411,7 @@ class Dashboard:
         self.closing = None
         self.controls = {}
         self.url = tk.StringVar()
-        self.awake = tk.BooleanVar()
+        self.awake = tk.BooleanVar(value=True)
         self._configure_style()
 
         window.title("FACT Automation")
@@ -473,6 +473,7 @@ class Dashboard:
         self.database = QueuePanel(grid)
         self.database.grid(row=1, column=1, sticky="nsew", padx=6, pady=6)
 
+        self._set_awake()
         apply_native_titlebar(window)
         self.refresh()
         self.tick()
